@@ -1,0 +1,31 @@
+{
+  "desktop_environment": "auto",
+  "camera": {
+    "primary_device": "/dev/video0",
+    "fallback_device": "/dev/video0",
+    "width": 640,
+    "height": 480,
+    "fps": 30,
+    "fourcc": "MJPG",
+    "capture_timeout_seconds": 5.0
+  },
+  "biometrics": {
+    "face_detection_model": "models/face_detection_yunet_2022mar.onnx",
+    "face_recognition_model": "models/face_recognition_sface_2021dec.onnx",
+    "embeddings_file": "data/user_embeddings.npy",
+    "detection_threshold": 0.7,
+    "cosine_similarity_threshold": 0.42,
+    "consecutive_matches_required": 2,
+    "min_brightness": 30.0,
+    "min_sharpness_laplacian_var": 45.0,
+    "samples_to_enroll": 5
+  },
+  "unlock": {
+    "retry_delay_seconds": 3.0,
+    "standby_delay_seconds": 30.0,
+    "max_consecutive_attempts": 2,
+    "check_dpms_state": true,
+    "check_lid_state": true,
+    "check_user_activity": true
+  }
+}

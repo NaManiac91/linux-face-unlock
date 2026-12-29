@@ -1,0 +1,22 @@
+# Biometric user data (strictly private embeddings and captures)
+data/*
+!data/.gitkeep
+
+# Large ONNX neural network models (downloaded via setup.sh)
+models/*.onnx
+
+# C++ Build artifacts & directories
+build/
+bin/
+*.o
+*.a
+*.so
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# Workspace Agent contract symlinks
+AGENTS.md
+.agents

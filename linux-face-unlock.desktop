@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Linux Face Unlock
+GenericName=Biometric Face Unlock Settings
+Comment=Configure facial recognition unlock, enroll your face, and manage the background service
+Exec=linux-face-unlock-gui
+Icon=camera-web
+Terminal=false
+Categories=Settings;System;Security;
+Keywords=face;unlock;biometric;webcam;cinnamon;xfce;mate;
+StartupNotify=true

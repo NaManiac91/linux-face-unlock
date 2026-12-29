@@ -1,0 +1,54 @@
+/**
+ * @file dbus_listener.hpp
+ * @brief Native D-Bus session listener for screensaver ActiveChanged signals (XFCE, Cinnamon, MATE, freedesktop).
+ *
+ * Licensed under the GNU General Public License v3.0.
+ */
+
+#ifndef DBUS_LISTENER_HPP
+#define DBUS_LISTENER_HPP
+
+#include <string>
+#include <dbus/dbus.h>
+
+class DBusListener {
+public:
+    DBusListener(
+        const std::string& destination = "org.xfce.ScreenSaver",
+        const std::string& object_path = "/org/xfce/ScreenSaver",
+        const std::string& interface_name = "org.xfce.ScreenSaver",
+        const std::string& query_command = "xfce4-screensaver-command -q"
+    );
+    ~DBusListener();
+
+    /**
+     * @brief Checks if connection to D-Bus session bus is established.
+     */
+    bool is_connected() const { return conn_ != nullptr; }
+
+    /**
+     * @brief Checks pending messages for incoming ActiveChanged signals non-blockingly.
+     * @param[out] is_locked Set to true if locked, false if unlocked.
+     * @return True if a new signal was processed, False otherwise.
+     */
+    bool check_signal(bool& is_locked);
+
+    /**
+     * @brief Queries current screen lock status via D-Bus method call GetActive().
+     */
+    bool query_screen_locked();
+
+    /**
+     * @brief Returns the fallback command used to query screen lock status.
+     */
+    const std::string& query_command() const { return query_command_; }
+
+private:
+    std::string destination_;
+    std::string object_path_;
+    std::string interface_name_;
+    std::string query_command_;
+    DBusConnection* conn_ = nullptr;
+};
+
+#endif // DBUS_LISTENER_HPP
