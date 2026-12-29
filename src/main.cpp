@@ -10,20 +10,67 @@
 #include "face_engine.hpp"
 #include "config.hpp"
 
-#include <iostream>
-#include <vector>
-#include <string>
+#include <cerrno>
 #include <chrono>
-#include <thread>
-#include <fstream>
+#include <csignal>
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 
+namespace {
+
+volatile sig_atomic_t g_enroll_stop = 0;
+
+void enroll_signal_handler(int signum) {
+    g_enroll_stop = signum;
+}
+
+bool proc_matches_uid(int pid, uid_t expected_uid) {
+    std::ifstream status_f("/proc/" + std::to_string(pid) + "/status");
+    if (!status_f.is_open()) {
+        return false;
+    }
+    std::string line;
+    while (std::getline(status_f, line)) {
+        if (line.rfind("Uid:", 0) == 0) {
+            std::istringstream iss(line.substr(4));
+            unsigned long ruid = 0;
+            if (iss >> ruid) {
+                return static_cast<uid_t>(ruid) == expected_uid;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+bool proc_is_face_unlock(int pid) {
+    std::ifstream cmd_f("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
+    if (!cmd_f.is_open()) {
+        return false;
+    }
+    std::string argv0;
+    if (!std::getline(cmd_f, argv0, '\0')) {
+        return false;
+    }
+    std::string base = fs::path(argv0).filename().string();
+    return base == "linux-face-unlock";
+}
+
+} // namespace
+
 static void print_usage(const char* prog_name) {
     std::cout << "Usage: " << prog_name << " [OPTION]\n"
-              << "A lightweight, secure userspace facial recognition unlock tool for Linux desktops (XFCE, Cinnamon, MATE, KDE/freedesktop).\n\n"
+              << "A lightweight userspace facial recognition convenience unlock tool for Linux desktops (XFCE, Cinnamon, MATE, KDE/freedesktop).\n\n"
               << "Options:\n"
               << "  --daemon         Run background screen monitoring daemon (default)\n"
               << "  --enroll         Interactively enroll facial templates from webcam\n"
@@ -38,6 +85,23 @@ static int run_enroll(const AppConfig& config) {
     std::cout << "============================================================\n";
     std::cout << "  Linux Face Unlock - Biometric Face Enrollment Tool\n";
     std::cout << "============================================================\n";
+    std::cout << "[NOTE] RGB facial recognition provides convenience unlock only\n"
+              << "       and does NOT protect against photos or screens.\n\n";
+
+    g_enroll_stop = 0;
+    struct sigaction sa{};
+    sa.sa_handler = enroll_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    struct sigaction old_int{};
+    struct sigaction old_term{};
+    sigaction(SIGINT, &sa, &old_int);
+    sigaction(SIGTERM, &sa, &old_term);
+
+    auto restore_signals = [&]() {
+        sigaction(SIGINT, &old_int, nullptr);
+        sigaction(SIGTERM, &old_term, nullptr);
+    };
 
     std::string det_path = config.resolve_model_path(config.biometrics.face_detection_model);
     std::string rec_path = config.resolve_model_path(config.biometrics.face_recognition_model);
@@ -54,6 +118,7 @@ static int run_enroll(const AppConfig& config) {
         );
     } catch (const std::exception& e) {
         std::cerr << "[ERROR] Could not initialize FaceEngine: " << e.what() << "\n";
+        restore_signals();
         return 1;
     }
 
@@ -65,6 +130,7 @@ static int run_enroll(const AppConfig& config) {
         cap = open_camera_with_fallback(config.camera);
     } catch (const std::exception& e) {
         std::cerr << "[ERROR] Cannot open camera: " << e.what() << "\n";
+        restore_signals();
         return 1;
     }
 
@@ -72,30 +138,68 @@ static int run_enroll(const AppConfig& config) {
     if (target_samples < 3) target_samples = 5;
 
     std::cout << "[INFO] Please look directly at the webcam.\n";
-    std::cout << "[INFO] Capturing " << target_samples << " facial variations (straight, slight left/right/up/down)...\n\n";
+    std::cout << "[INFO] Capturing " << target_samples << " facial variations (straight, slight left/right/up/down, 60s timeout)...\n\n";
 
     std::vector<cv::Mat> captured_embeddings;
     cv::Mat frame;
+    auto start_time = std::chrono::steady_clock::now();
+    constexpr double ENROLL_TIMEOUT_SECONDS = 60.0;
+    constexpr double MIN_INTER_SAMPLE_SIMILARITY = 0.30;
 
-    while (static_cast<int>(captured_embeddings.size()) < target_samples) {
+    while (g_enroll_stop == 0 && static_cast<int>(captured_embeddings.size()) < target_samples) {
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+        if (elapsed >= ENROLL_TIMEOUT_SECONDS) {
+            std::cerr << "\n[ERROR] Enrollment timed out after " << ENROLL_TIMEOUT_SECONDS << " seconds.\n";
+            break;
+        }
+
         if (!cap->read(frame) || frame.empty()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
 
-        AmbientQuality q = check_ambient_quality(frame, config.biometrics.min_brightness, config.biometrics.min_sharpness_laplacian_var);
+        AmbientQuality q = check_ambient_quality(
+            frame,
+            config.biometrics.min_brightness,
+            config.biometrics.min_sharpness_laplacian_var
+        );
         if (!q.is_valid) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             continue;
         }
 
-        cv::Mat faces = engine->detect_faces(frame);
-        if (!faces.empty() && faces.rows == 1) {
-            cv::Mat emb = engine->extract_embedding(frame, faces.row(0));
+        cv::Mat faces;
+        try {
+            faces = engine->detect_faces(frame);
+        } catch (const std::exception& e) {
+            std::cerr << "[WARN] Detection error: " << e.what() << "\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        if (!faces.empty() && faces.rows == 1 &&
+            FaceEngine::is_face_size_valid(faces.row(0), frame.cols, frame.rows)) {
+            cv::Mat emb;
+            try {
+                emb = engine->extract_embedding(frame, faces.row(0));
+            } catch (const std::exception& e) {
+                std::cerr << "[WARN] Embedding extraction error: " << e.what() << "\n";
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
             if (!emb.empty()) {
+                if (!captured_embeddings.empty()) {
+                    double coherence = engine->compare_embedding(emb, captured_embeddings[0]);
+                    if (coherence < MIN_INTER_SAMPLE_SIMILARITY) {
+                        std::cout << "  [!] Sample rejected (low consistency: " << coherence
+                                  << "); keep the same face centered.\n";
+                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                        continue;
+                    }
+                }
                 captured_embeddings.push_back(emb);
-                std::cout << "  [+] Sample #" << captured_embeddings.size() << "/" << target_samples 
-                          << " captured (Brightness: " << static_cast<int>(q.brightness) 
+                std::cout << "  [+] Sample #" << captured_embeddings.size() << "/" << target_samples
+                          << " captured (Brightness: " << static_cast<int>(q.brightness)
                           << ", Sharpness: " << static_cast<int>(q.sharpness) << ")\n";
                 std::this_thread::sleep_for(std::chrono::milliseconds(400));
             }
@@ -104,6 +208,17 @@ static int run_enroll(const AppConfig& config) {
     }
 
     cap->release();
+    restore_signals();
+
+    if (g_enroll_stop != 0) {
+        std::cerr << "\n[INFO] Enrollment cancelled by signal.\n";
+        return 1;
+    }
+    if (static_cast<int>(captured_embeddings.size()) < target_samples) {
+        std::cerr << "[ERROR] Incomplete enrollment (" << captured_embeddings.size()
+                  << "/" << target_samples << " samples); templates were not saved.\n";
+        return 1;
+    }
 
     std::cout << "\n[INFO] Saving " << captured_embeddings.size() << " biometric templates to: " << emb_path << "...\n";
     if (FaceEngine::save_embeddings(emb_path, captured_embeddings)) {
@@ -140,7 +255,7 @@ static int run_test(const AppConfig& config) {
 
     std::vector<cv::Mat> enrolled = FaceEngine::load_embeddings(emb_path);
     if (enrolled.empty()) {
-        std::cerr << "[ERROR] No enrolled templates found at " << emb_path << ". Run --enroll first.\n";
+        std::cerr << "[ERROR] No valid enrolled templates found at " << emb_path << ". Run --enroll first.\n";
         return 1;
     }
     std::cout << "[INFO] Loaded " << enrolled.size() << " enrolled templates.\n";
@@ -156,7 +271,7 @@ static int run_test(const AppConfig& config) {
         return 1;
     }
 
-    std::cout << "[INFO] Running 10-second live test (cosine threshold: " 
+    std::cout << "[INFO] Running 10-second live test (cosine threshold: "
               << config.biometrics.cosine_similarity_threshold << ")...\n";
 
     auto start = std::chrono::steady_clock::now();
@@ -168,20 +283,44 @@ static int run_test(const AppConfig& config) {
             continue;
         }
 
-        AmbientQuality q = check_ambient_quality(frame, config.biometrics.min_brightness, config.biometrics.min_sharpness_laplacian_var);
-        cv::Mat faces = engine->detect_faces(frame);
+        AmbientQuality q = check_ambient_quality(
+            frame,
+            config.biometrics.min_brightness,
+            config.biometrics.min_sharpness_laplacian_var
+        );
+
+        cv::Mat faces;
+        try {
+            faces = engine->detect_faces(frame);
+        } catch (const std::exception& e) {
+            std::cerr << "\n[WARN] Detection error: " << e.what() << "\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
 
         if (!q.is_valid) {
-            std::cout << "  [Frame] Poor quality: " << q.reason 
+            std::cout << "  [Frame] Poor quality: " << q.reason
                       << " (B: " << q.brightness << ", S: " << q.sharpness << ")\r" << std::flush;
         } else if (faces.empty()) {
-            std::cout << "  [Frame] Quality OK (B: " << static_cast<int>(q.brightness) 
+            std::cout << "  [Frame] Quality OK (B: " << static_cast<int>(q.brightness)
                       << ", S: " << static_cast<int>(q.sharpness) << "), No face detected.       \r" << std::flush;
+        } else if (faces.rows > 1) {
+            std::cout << "  [Frame] Multiple faces detected (" << faces.rows
+                      << "); only 1 face is accepted for unlock.      \r" << std::flush;
+        } else if (!FaceEngine::is_face_size_valid(faces.row(0), frame.cols, frame.rows)) {
+            std::cout << "  [Frame] Face too small / too far from camera.                           \r" << std::flush;
         } else {
-            cv::Mat emb = engine->extract_embedding(frame, faces.row(0));
+            cv::Mat emb;
+            try {
+                emb = engine->extract_embedding(frame, faces.row(0));
+            } catch (const std::exception& e) {
+                std::cerr << "\n[WARN] Embedding error: " << e.what() << "\n";
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
             double score = engine->compare_against_enrolled(emb, enrolled);
             std::string match_str = (score >= config.biometrics.cosine_similarity_threshold) ? "[MATCH!]" : "[NO MATCH]";
-            std::cout << "  " << match_str << " Score: " << score << " (Faces: " << faces.rows 
+            std::cout << "  " << match_str << " Score: " << score << " (Faces: " << faces.rows
                       << ", B: " << static_cast<int>(q.brightness) << ", S: " << static_cast<int>(q.sharpness) << ")    \n";
         }
 
@@ -215,22 +354,27 @@ static int run_status(const AppConfig& config) {
     std::cout << "\n\n";
 
     // 2. Camera Configuration
+    std::error_code ec;
     std::string primary_cam = config.camera.primary_device;
     std::string fallback_cam = config.camera.fallback_device;
-    bool prim_exists = fs::exists(primary_cam);
-    bool fall_exists = !fallback_cam.empty() && fs::exists(fallback_cam);
+    bool prim_exists = !primary_cam.empty() && fs::exists(primary_cam, ec) && !ec;
+    ec.clear();
+    bool fall_exists = !fallback_cam.empty() && fs::exists(fallback_cam, ec) && !ec;
+    ec.clear();
 
     std::cout << "[*] Camera Configuration:\n"
               << "    Primary Device:       " << primary_cam << (prim_exists ? " [FOUND]" : " [NOT FOUND]") << "\n"
               << "    Fallback Device:      " << fallback_cam << (fall_exists ? " [FOUND]" : " [NOT FOUND]") << "\n"
-              << "    Resolution / FPS:     " << config.camera.width << "x" << config.camera.height 
+              << "    Resolution / FPS:     " << config.camera.width << "x" << config.camera.height
               << " @ " << config.camera.fps << " FPS (" << config.camera.fourcc << ")\n\n";
 
     // 3. Neural Network Models
     std::string det_path = config.resolve_model_path(config.biometrics.face_detection_model);
     std::string rec_path = config.resolve_model_path(config.biometrics.face_recognition_model);
-    bool det_found = fs::exists(det_path);
-    bool rec_found = fs::exists(rec_path);
+    bool det_found = !det_path.empty() && fs::is_regular_file(det_path, ec) && !ec;
+    ec.clear();
+    bool rec_found = !rec_path.empty() && fs::is_regular_file(rec_path, ec) && !ec;
+    ec.clear();
 
     std::cout << "[*] Neural Network Models:\n"
               << "    Detection (YuNet):    " << det_path << (det_found ? " [OK]" : " [MISSING - run setup.sh]") << "\n"
@@ -248,26 +392,30 @@ static int run_status(const AppConfig& config) {
         std::cout << "    Enrollment Status:    [ENROLLED] (" << enrolled.size() << " face templates loaded)\n\n";
     }
 
-    // 5. Background Daemon Status
-    const char* xdg_runtime = getenv("XDG_RUNTIME_DIR");
-    std::string lock_dir = xdg_runtime ? xdg_runtime : "/tmp";
-    std::string lock_path = lock_dir + "/linux-face-unlock-" + std::to_string(getuid()) + ".lock";
-
+    // 5. Background Daemon Status (verified via flock + UID + cmdline argv[0])
     std::cout << "[*] Daemon Service Status:\n";
     bool daemon_running = false;
     int pid = -1;
-    if (fs::exists(lock_path)) {
-        std::ifstream f(lock_path);
-        if (f >> pid && pid > 0) {
-            std::string cmdline_path = "/proc/" + std::to_string(pid) + "/cmdline";
-            if (fs::exists(cmdline_path)) {
-                std::ifstream cmd_f(cmdline_path);
-                std::string cmd;
-                if (cmd_f >> cmd && cmd.find("face-unlock") != std::string::npos) {
-                    daemon_running = true;
+    std::string lock_path;
+    int lock_fd = open_instance_lockfile(false, &lock_path);
+    if (lock_fd >= 0) {
+        if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+            char buf[32]{};
+            ssize_t n = read(lock_fd, buf, sizeof(buf) - 1);
+            if (n > 0) {
+                try {
+                    int parsed_pid = std::stoi(std::string(buf, static_cast<size_t>(n)));
+                    if (parsed_pid > 0 && proc_matches_uid(parsed_pid, getuid()) && proc_is_face_unlock(parsed_pid)) {
+                        pid = parsed_pid;
+                        daemon_running = true;
+                    }
+                } catch (...) {
                 }
             }
+        } else {
+            flock(lock_fd, LOCK_UN);
         }
+        close(lock_fd);
     }
 
     if (daemon_running) {
@@ -302,7 +450,12 @@ int main(int argc, char* argv[]) {
             mode = Mode::Help;
         } else if (arg == "-v" || arg == "--version") {
             mode = Mode::Version;
-        } else if (arg == "--config" && i + 1 < argc) {
+        } else if (arg == "--config") {
+            if (i + 1 >= argc) {
+                std::cerr << "Option '--config' requires a path argument.\n";
+                print_usage(argv[0]);
+                return 1;
+            }
             config_path = argv[++i];
         } else {
             std::cerr << "Unknown option: " << arg << "\n";
@@ -323,18 +476,25 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (mode == Mode::Daemon) {
+        LinuxFaceUnlockDaemon daemon(config_path);
+        return daemon.run() ? 0 : 1;
+    }
+
     AppConfig config;
-    config.load(config_path);
+    if (!config.load(config_path)) {
+        if (!config_path.empty()) {
+            std::cerr << "[ERROR] Failed to load specified config file: " << config_path << "\n";
+            return 1;
+        }
+        std::cerr << "[WARN] Config loading failed; continuing with built-in defaults.\n";
+    }
 
     if (mode == Mode::Enroll) {
         return run_enroll(config);
     } else if (mode == Mode::Test) {
         return run_test(config);
-    } else if (mode == Mode::ShowStatus) {
-        return run_status(config);
     } else {
-        LinuxFaceUnlockDaemon daemon(config_path);
-        daemon.run();
-        return 0;
+        return run_status(config);
     }
 }

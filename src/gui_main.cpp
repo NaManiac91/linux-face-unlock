@@ -31,7 +31,12 @@ int main(int argc, char* argv[]) {
         } else if (arg == "-v" || arg == "--version") {
             std::cout << "linux-face-unlock-gui 1.0.0 (GTK3 C++17)\n";
             return 0;
-        } else if (arg == "--config" && i + 1 < argc) {
+        } else if (arg == "--config") {
+            if (i + 1 >= argc) {
+                std::cerr << "Option '--config' requires a path argument.\n";
+                print_gui_usage(argv[0]);
+                return 1;
+            }
             config_path = argv[++i];
         } else {
             std::cerr << "Unknown option: " << arg << "\n";

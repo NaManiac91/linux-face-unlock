@@ -110,7 +110,7 @@ GuiWindow::GuiWindow(const std::string& custom_config_path)
     : custom_config_path_(custom_config_path),
       ui_alive_(std::make_shared<std::atomic<bool>>(true)),
       cancellable_(g_cancellable_new()) {
-    config_.load(custom_config_path_);
+    bool config_loaded_ok = config_.load(custom_config_path_);
     apply_css();
 
     window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -153,6 +153,12 @@ GuiWindow::GuiWindow(const std::string& custom_config_path)
     load_settings_into_ui();
     refresh_service_status();
     refresh_logs();
+    if (!config_loaded_ok) {
+        show_info_bar(
+            GTK_MESSAGE_WARNING,
+            "Failed to load configuration file; using built-in default values."
+        );
+    }
 }
 
 GuiWindow::~GuiWindow() {
@@ -380,6 +386,11 @@ GtkWidget* GuiWindow::build_enrollment_tab() {
     enroll_feedback_label_ = make_val_label("Idle.");
     gtk_box_pack_start(GTK_BOX(enroll_box), enroll_feedback_label_, FALSE, FALSE, 0);
 
+    GtkWidget* security_note = make_val_label(
+        "Security note: RGB face matching is for convenience unlock only and does not protect against printed photos, screens, or replay attacks. Keep a strong account password enabled."
+    );
+    gtk_box_pack_start(GTK_BOX(enroll_box), security_note, FALSE, FALSE, 0);
+
     gtk_box_pack_start(GTK_BOX(page), enroll_frame, FALSE, FALSE, 0);
 
     // 2. Live Recognition Test Section
@@ -511,7 +522,7 @@ GtkWidget* GuiWindow::build_settings_tab() {
     gtk_widget_set_margin_bottom(bio_grid, 10);
     gtk_container_add(GTK_CONTAINER(bio_frame), bio_grid);
 
-    GtkAdjustment* sim_adj = gtk_adjustment_new(0.42, 0.10, 0.95, 0.01, 0.05, 0.0);
+    GtkAdjustment* sim_adj = gtk_adjustment_new(0.42, 0.36, 0.95, 0.01, 0.05, 0.0);
     settings_sim_scale_ = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL, sim_adj);
     gtk_scale_set_draw_value(GTK_SCALE(settings_sim_scale_), FALSE);
     gtk_scale_set_digits(GTK_SCALE(settings_sim_scale_), 2);
@@ -522,7 +533,7 @@ GtkWidget* GuiWindow::build_settings_tab() {
     gtk_box_pack_start(GTK_BOX(sim_box), settings_sim_scale_, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(sim_box), settings_sim_spin_, FALSE, FALSE, 0);
 
-    settings_matches_spin_ = gtk_spin_button_new_with_range(1.0, 10.0, 1.0);
+    settings_matches_spin_ = gtk_spin_button_new_with_range(2.0, 10.0, 1.0);
     gtk_spin_button_set_digits(GTK_SPIN_BUTTON(settings_matches_spin_), 0);
 
     settings_brightness_spin_ = gtk_spin_button_new_with_range(0.0, 255.0, 1.0);
@@ -931,8 +942,28 @@ void GuiWindow::toggle_enrollment() {
                     continue;
                 }
 
+                if (!FaceEngine::is_face_size_valid(faces.row(0), frame.cols, frame.rows)) {
+                    post_to_ui(alive, [this]() {
+                        gtk_label_set_text(GTK_LABEL(enroll_feedback_label_),
+                                           "Face too small — move closer to the camera.");
+                    });
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    continue;
+                }
+
                 cv::Mat emb = engine->extract_embedding(frame, faces.row(0));
                 if (!emb.empty()) {
+                    if (!captured_embeddings.empty()) {
+                        double coherence = engine->compare_embedding(emb, captured_embeddings[0]);
+                        if (coherence < 0.30) {
+                            post_to_ui(alive, [this]() {
+                                gtk_label_set_text(GTK_LABEL(enroll_feedback_label_),
+                                                   "Sample rejected (inconsistent with first pose) — keep your face centered.");
+                            });
+                            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                            continue;
+                        }
+                    }
                     captured_embeddings.push_back(emb);
                     int count = static_cast<int>(captured_embeddings.size());
                     double frac = static_cast<double>(count) / static_cast<double>(target_samples);
@@ -1160,7 +1191,9 @@ void GuiWindow::toggle_live_test() {
 
                 double score = 0.0;
                 bool has_enrolled = !enrolled.empty();
-                if (face_detected && has_enrolled) {
+                bool single_valid_face = (faces_count == 1 &&
+                                          FaceEngine::is_face_size_valid(faces.row(0), frame.cols, frame.rows));
+                if (q.is_valid && single_valid_face && has_enrolled) {
                     cv::Mat emb = engine->extract_embedding(frame, faces.row(0));
                     score = engine->compare_against_enrolled(emb, enrolled);
                 }
@@ -1183,9 +1216,20 @@ void GuiWindow::toggle_live_test() {
                     if (!has_enrolled) {
                         gtk_label_set_text(GTK_LABEL(test_similarity_label_), "N/A (no enrolled templates)");
                         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(test_similarity_bar_), 0.0);
+                    } else if (!q.is_valid) {
+                        gtk_label_set_text(GTK_LABEL(test_similarity_label_), "Skipped (poor frame quality)");
+                        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(test_similarity_bar_), 0.0);
                     } else if (!face_detected) {
                         gtk_label_set_text(GTK_LABEL(test_similarity_label_),
                                            ("0.000 / " + format_double(threshold, 2) + " (No face)").c_str());
+                        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(test_similarity_bar_), 0.0);
+                    } else if (faces_count > 1) {
+                        gtk_label_set_text(GTK_LABEL(test_similarity_label_),
+                                           "Skipped (multiple faces detected — only 1 allowed)");
+                        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(test_similarity_bar_), 0.0);
+                    } else if (!single_valid_face) {
+                        gtk_label_set_text(GTK_LABEL(test_similarity_label_),
+                                           "Skipped (face too small / too far)");
                         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(test_similarity_bar_), 0.0);
                     } else {
                         bool is_match = (score >= threshold);
@@ -1297,7 +1341,7 @@ void GuiWindow::load_settings_into_ui() {
 
 void GuiWindow::on_reset_defaults_clicked() {
     show_confirm_dialog(
-        "Reset all settings in the form to default values?\n\nClick 'Save & Apply' afterward to persist changes.",
+        "Reset all settings (including advanced config.json fields not shown here, such as custom commands, model paths, and resolution) to default values?\n\nClick 'Save & Apply' afterward to persist changes.",
         "Cancel",
         "Reset",
         [this]() {

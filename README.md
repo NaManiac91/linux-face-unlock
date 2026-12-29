@@ -1,8 +1,10 @@
 # 👤 Linux Face Unlock (Native Userspace C++ Edition)
 
-A lightweight, high-performance, secure **100% userspace facial recognition unlock daemon (`userspace-face-unlock`)** for Linux desktops that automatically unlocks your screen locker using facial biometrics when you return in front of your PC.
+A lightweight, high-performance **100% userspace facial recognition convenience unlock daemon (`userspace-face-unlock`)** for X11 Linux desktops that unlocks your screen locker using facial recognition when you return in front of your PC.
 
-Designed with **native multi-Desktop Environment (DE) auto-detection**, supporting **XFCE**, **Cinnamon**, **MATE**, and **freedesktop-compliant lockers** (such as KDE Plasma / loginctl).
+> **Security Notice (No Hardware Anti-Spoofing / Liveness):** Standard RGB webcam matching (YuNet + SFace) is intended as **convenience unlock, not hardened biometric security**. It does **not** perform true liveness or presentation-attack detection (PAD) and can be spoofed by printed photos, phone/tablet screens, or video replay. Keep a strong password enabled; `/etc/pam.d/` and login authentication remain completely untouched. In addition, enrolled embeddings (`user_embeddings.npy`) are stored **unencrypted** on disk (protected by POSIX `0700` directory / `0600` file permissions); use full-disk encryption (LUKS/`fscrypt`) if at-rest encryption is required.
+
+Designed with **native multi-Desktop Environment (DE) auto-detection**, supporting **XFCE**, **Cinnamon**, **MATE**, and a generic `org.freedesktop.ScreenSaver` / `loginctl` profile (X11 sessions; Wayland/GNOME lack X11 `libXss`/DPMS idle/display monitoring).
 
 Written in **modern C++17** using OpenCV's native Deep Neural Network (`dnn`) module with YuNet and SFace ONNX models.
 
@@ -23,12 +25,12 @@ Written in **modern C++17** using OpenCV's native Deep Neural Network (`dnn`) mo
   * **Face Detection:** `cv::FaceDetectorYN` (YuNet 2022mar ONNX, compatible with LTS OpenCV 4.5.4+)
   * **Face Recognition:** `cv::FaceRecognizerSF` (SFace 2021dec ONNX)
 * **Energy & Battery Conscious:**
-  * **0% CPU Idle:** Uses native asynchronous session D-Bus signal monitoring on socket without busy polling.
-  * **Hardware Laptop Lid Awareness:** Automatically queries `/proc/acpi/button/lid/` to avoid activating the webcam while closed against the keyboard, and triggers instant recognition upon lid opening.
-  * **X11 User Activity Detection:** Uses native `XScreenSaverQueryInfo` (`libXss`) to instantly wake the daemon upon mouse or keyboard movement without waiting for cooldown timers.
+  * **Low Idle Overhead:** Combines native session D-Bus `ActiveChanged` signal monitoring with a lightweight 0.5–1s polling loop and a 20s rate-limited watchdog query.
+  * **Hardware Laptop Lid Awareness:** Automatically queries `/proc/acpi/button/lid/` to avoid activating the webcam while closed against the keyboard, and triggers recognition upon lid opening (within the per-lock-cycle retry limit).
+  * **X11 User Activity Detection:** Uses native `XScreenSaverQueryInfo` (`libXss`) to wake from standby cooldown upon mouse or keyboard movement on X11 sessions.
   * **DPMS Display Sleep Awareness:** Skips camera capture while the monitor is powered down by DPMS.
-  * **Anti-Spoofing & Ambient Checks:** Rejects dark frames and verifies image sharpness (Laplacian variance) across consecutive frames.
-  * **False-Positive Prevention:** Requires 2 consecutive matching frames (Cosine Similarity $\ge$ 0.42).
+  * **Ambient & Face Quality Checks (Not Liveness/PAD):** Rejects dark/blurry frames and tiny bounding boxes, verifies single-face framing, and requires consecutive matching frames (default 2, Cosine Similarity $\ge$ 0.42). *Does not defend against printed photos or screens.*
+  * **Per-Lock-Cycle Attempt Limit:** Caps total failed biometric attempts per lock cycle (requiring password unlock once exhausted) and checks inter-sample consistency during enrollment.
 
 ---
 
@@ -43,23 +45,23 @@ linux-face-unlock/
 ├── models/                      # OpenCV Zoo ONNX neural network models
 │   ├── face_detection_yunet_2022mar.onnx
 │   └── face_recognition_sface_2021dec.onnx
-├── data/
-│   └── user_embeddings.npy      # Saved 128-D biometric vectors (chmod 0600)
+├── data/                          # Optional local data dir (chmod 0700; runtime default is ~/.local/share/linux-face-unlock/)
 ├── src/                         # Native C++ source code
 │   ├── main.cpp                 # Unified CLI driver (--daemon, --test, --enroll)
 │   ├── gui_main.cpp             # GTK3 companion GUI entry point
 │   ├── gui_window.hpp / .cpp    # GTK3 tabs: Status/Service, Enrollment/Test, Settings
-│   ├── gui_process.hpp / .cpp   # Non-blocking GIO subprocess helpers (systemctl/journalctl)
+│   ├── gui_process.hpp / .cpp   # Non-blocking bounded GIO subprocess helpers (systemctl/journalctl)
 │   ├── daemon.hpp / .cpp        # Background service loop & power management
-│   ├── face_engine.hpp / .cpp   # YuNet detection & SFace recognition pipeline
-│   ├── camera_utils.hpp / .cpp  # V4L2 camera capture, listing & ambient validation
+│   ├── process_utils.hpp / .cpp # Shell-free posix_spawnp execution & tokenizer
+│   ├── face_engine.hpp / .cpp   # YuNet detection & SFace recognition pipeline (.npy v1/v2/v3)
+│   ├── camera_utils.hpp / .cpp  # V4L2-only camera capture, listing & ambient validation
 │   ├── power_monitor.hpp / .cpp # Hardware lid switch & X11 idle/DPMS monitor
-│   ├── dbus_listener.hpp / .cpp # Native D-Bus session signal listener
+│   ├── dbus_listener.hpp / .cpp # Native D-Bus session signal listener (sender/path validated)
 │   └── config.hpp / .cpp        # JSON configuration parser, writer & path resolver
 ├── tests/                       # Unit and multi-DE regression test suites
-│   └── test_multi_de.cpp        # Automated tests for DE detection & profile mapping
+│   └── test_multi_de.cpp        # Automated tests for DE detection, profiles, and security checks
 ├── linux-face-unlock.desktop    # Freedesktop Application Menu entry
-└── linux-face-unlock.service    # systemd --user service unit
+└── linux-face-unlock.service.in # Hardened systemd --user service unit template
 ```
 
 ---
@@ -93,8 +95,8 @@ This builds the standalone daemon at `build/linux-face-unlock` and the native GT
 For a 100% point-and-click experience on Linux Mint (Cinnamon, MATE, XFCE) without editing JSON or using the CLI:
 
 ```bash
-# Launch from local build:
-./build/linux-face-unlock-gui
+# Launch from local build (pass --config ./config.json to use local models/data):
+./build/linux-face-unlock-gui --config ./config.json
 # or
 make gui
 ```
@@ -111,17 +113,17 @@ The GUI provides three tabs:
 Run the interactive enrollment tool to capture your facial variations (straight, slight left/right/up/down):
 
 ```bash
-./build/linux-face-unlock --enroll
+./build/linux-face-unlock --config ./config.json --enroll
 ```
 
-The tool will capture 5 samples, extract 128-D normalized embedding vectors, and save them securely with `chmod 0600` permissions into `data/user_embeddings.npy`.
+The tool will capture 5 consistent samples, extract 128-D normalized embedding vectors, and save them unencrypted with `chmod 0600` permissions (in a `0700` directory) into `~/.local/share/linux-face-unlock/user_embeddings.npy` (or relative to `--config` when explicitly specified).
 
 ### 4. Diagnostic & Live Test
 
 To test the webcam capture, ambient checks, and real-time similarity score without locking your screen:
 
 ```bash
-./build/linux-face-unlock --test
+./build/linux-face-unlock --config ./config.json --test
 ```
 
 ### 5. System Diagnostics & Status Check
@@ -129,7 +131,7 @@ To test the webcam capture, ambient checks, and real-time similarity score witho
 To inspect your desktop environment auto-detection, camera availability, neural models, enrolled templates, and background daemon status:
 
 ```bash
-./build/linux-face-unlock --status
+./build/linux-face-unlock --config ./config.json --status
 # or
 make status
 ```
@@ -177,7 +179,7 @@ The package will be generated at `build/linux-face-unlock_1.0.0_amd64.deb`.
 
 ## ⚙️ Configuration (`config.json`)
 
-All profiles, thresholds, and parameters can be tuned in `config.json`:
+All profiles, thresholds, and parameters can be tuned in `~/.config/linux-face-unlock/config.json` (saved with `0600` permissions). For safety, `config.json` is **not** auto-loaded from the current working directory; pass `--config <path>` explicitly to use a custom file:
 
 ### Desktop Environment Selection
 * `desktop_environment`: Target desktop environment profile. Accepted values:
@@ -199,8 +201,8 @@ If specified in `config.json` under `"unlock"`, explicit settings always overrid
 ### Hardware & Biometric Parameters
 * `camera.primary_device`: Device path or persistent symlink (default `/dev/video0`).
 * `camera.capture_timeout_seconds`: Maximum camera run time per unlock attempt (default `5.0`).
-* `biometrics.cosine_similarity_threshold`: Cosine similarity score required for positive match (default `0.42`).
-* `biometrics.consecutive_matches_required`: Number of consecutive matching frames required (default `2`).
+* `biometrics.cosine_similarity_threshold`: Cosine similarity score required for positive match (default `0.42`, clamped to `0.36`–`0.95`).
+* `biometrics.consecutive_matches_required`: Number of consecutive matching frames required (default `2`, clamped to `2`–`10`).
 * `biometrics.min_brightness`: Minimum mean pixel brightness required (default `30.0`).
 * `biometrics.min_sharpness_laplacian_var`: Minimum focus/sharpness variance required (default `45.0`).
 * `unlock.max_consecutive_attempts`: Maximum consecutive recognition attempts upon lock before entering standby (default `2`).

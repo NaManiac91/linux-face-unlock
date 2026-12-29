@@ -7,33 +7,67 @@
 
 #include "power_monitor.hpp"
 
-#include <iostream>
-#include <fstream>
-#include <filesystem>
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
 
 namespace fs = std::filesystem;
 
+namespace {
+
+int non_fatal_x11_error_handler(Display*, XErrorEvent* ev) {
+    if (ev) {
+        std::cerr << "[WARN] Transient X11 error ignored (code: "
+                  << static_cast<int>(ev->error_code) << ", request: "
+                  << static_cast<int>(ev->request_code) << ").\n";
+    }
+    return 0;
+}
+
+void set_cloexec(int fd) {
+    if (fd < 0) return;
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+} // namespace
+
 bool is_laptop_lid_closed() {
     const std::string lid_dir = "/proc/acpi/button/lid";
-    if (!fs::exists(lid_dir)) {
+    std::error_code ec;
+    if (!fs::exists(lid_dir, ec) || ec) {
         return false;
     }
 
     try {
-        for (const auto& entry : fs::directory_iterator(lid_dir)) {
-            if (entry.is_directory()) {
-                fs::path state_file = entry.path() / "state";
-                if (fs::exists(state_file)) {
-                    std::ifstream f(state_file);
-                    std::string line;
-                    while (std::getline(f, line)) {
-                        std::transform(line.begin(), line.end(), line.begin(), ::tolower);
-                        if (line.find("closed") != std::string::npos) {
-                            return true;
-                        }
-                    }
+        for (const auto& entry : fs::directory_iterator(lid_dir, fs::directory_options::skip_permission_denied, ec)) {
+            if (ec) {
+                break;
+            }
+            std::error_code dir_ec;
+            if (!entry.is_directory(dir_ec) || dir_ec) {
+                continue;
+            }
+            fs::path state_file = entry.path() / "state";
+            std::error_code file_ec;
+            if (!fs::exists(state_file, file_ec) || file_ec) {
+                continue;
+            }
+            std::ifstream f(state_file);
+            std::string line;
+            while (std::getline(f, line)) {
+                std::transform(line.begin(), line.end(), line.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (line.find("closed") != std::string::npos) {
+                    return true;
                 }
             }
         }
@@ -45,16 +79,27 @@ bool is_laptop_lid_closed() {
 
 X11Monitor::X11Monitor() {
     const char* display_name = getenv("DISPLAY");
-    display_ = XOpenDisplay(display_name ? display_name : ":0");
-    if (!display_) {
-        std::cerr << "[WARN] Unable to connect to X11 display: " 
-                  << (display_name ? display_name : ":0") << "\n";
+    if (!display_name || display_name[0] == '\0') {
+        std::cerr << "[WARN] DISPLAY is not set; X11 DPMS/idle monitoring disabled.\n";
         return;
     }
 
+    prev_error_handler_ = XSetErrorHandler(non_fatal_x11_error_handler);
+    installed_error_handler_ = true;
+
+    display_ = XOpenDisplay(display_name);
+    if (!display_) {
+        std::cerr << "[WARN] Unable to connect to X11 display: " << display_name << "\n";
+        XSetErrorHandler(prev_error_handler_);
+        installed_error_handler_ = false;
+        prev_error_handler_ = nullptr;
+        return;
+    }
+
+    set_cloexec(ConnectionNumber(display_));
     root_window_ = DefaultRootWindow(display_);
 
-    int dummy1, dummy2;
+    int dummy1 = 0, dummy2 = 0;
     has_dpms_ = DPMSQueryExtension(display_, &dummy1, &dummy2) && DPMSCapable(display_);
     has_xss_ = XScreenSaverQueryExtension(display_, &dummy1, &dummy2);
 
@@ -71,6 +116,11 @@ X11Monitor::~X11Monitor() {
     if (display_) {
         XCloseDisplay(display_);
         display_ = nullptr;
+    }
+    if (installed_error_handler_) {
+        XSetErrorHandler(prev_error_handler_);
+        installed_error_handler_ = false;
+        prev_error_handler_ = nullptr;
     }
 }
 
@@ -108,7 +158,9 @@ long X11Monitor::get_user_idle_ms() {
     }
 
     if (XScreenSaverQueryInfo(display_, root_window_, xss_info_)) {
-        return static_cast<long>(xss_info_->idle);
+        unsigned long raw_idle = xss_info_->idle;
+        unsigned long max_signed = static_cast<unsigned long>(std::numeric_limits<long>::max());
+        return static_cast<long>(std::min(raw_idle, max_signed));
     }
     return -1;
 }

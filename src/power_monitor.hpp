@@ -28,6 +28,9 @@ public:
     X11Monitor();
     ~X11Monitor();
 
+    X11Monitor(const X11Monitor&) = delete;
+    X11Monitor& operator=(const X11Monitor&) = delete;
+
     /**
      * @brief Checks if connection to X11 display is active and valid.
      */
@@ -56,6 +59,8 @@ private:
     bool has_dpms_ = false;
     bool has_xss_ = false;
     XScreenSaverInfo* xss_info_ = nullptr;
+    int (*prev_error_handler_)(Display*, XErrorEvent*) = nullptr;
+    bool installed_error_handler_ = false;
 };
 
 #endif // POWER_MONITOR_HPP

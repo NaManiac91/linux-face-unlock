@@ -16,13 +16,18 @@ build: $(BUILD_DIR)/Makefile
 	cmake --build "$(BUILD_DIR)" -j$$(nproc)
 
 clean:
+	@case "$(BUILD_DIR)" in \
+		""|"."|".."|"/"|/*|*..* ) echo "Refusing to clean unsafe BUILD_DIR: $(BUILD_DIR)"; exit 1 ;; \
+	esac
 	rm -rf "$(BUILD_DIR)"
 
 install: build
 	sudo cmake --install "$(BUILD_DIR)"
 
 uninstall:
-	@test -n "$(INSTALL_PREFIX)" || { echo "Refusing to uninstall with empty INSTALL_PREFIX"; exit 1; }
+	@case "$(INSTALL_PREFIX)" in \
+		""|"/"|"."|"..") echo "Refusing to uninstall with unsafe INSTALL_PREFIX: $(INSTALL_PREFIX)"; exit 1 ;; \
+	esac
 	sudo rm -f "$(INSTALL_PREFIX)/bin/linux-face-unlock"
 	sudo rm -f "$(INSTALL_PREFIX)/bin/linux-face-unlock-gui"
 	sudo rm -f "$(INSTALL_PREFIX)/share/applications/linux-face-unlock.desktop"
@@ -33,17 +38,17 @@ package: build
 	cd "$(BUILD_DIR)" && cpack -G DEB
 
 run: build
-	"./$(BUILD_DIR)/linux-face-unlock" --daemon
+	"./$(BUILD_DIR)/linux-face-unlock" --config ./config.json --daemon
 
 gui: build
-	"./$(BUILD_DIR)/linux-face-unlock-gui"
+	"./$(BUILD_DIR)/linux-face-unlock-gui" --config ./config.json
 
 status: build
-	"./$(BUILD_DIR)/linux-face-unlock" --status
+	"./$(BUILD_DIR)/linux-face-unlock" --config ./config.json --status
 
 test-unit: build
-	"./$(BUILD_DIR)/test_multi_de"
+	ctest --test-dir "$(BUILD_DIR)" --output-on-failure
 
 test: build
-	"./$(BUILD_DIR)/test_multi_de"
-	"./$(BUILD_DIR)/linux-face-unlock" --test
+	ctest --test-dir "$(BUILD_DIR)" --output-on-failure
+	"./$(BUILD_DIR)/linux-face-unlock" --config ./config.json --test

@@ -13,15 +13,27 @@
 #include <vector>
 
 /**
- * @brief Atomically writes a byte buffer to target filepath using mkstemp (0600/O_EXCL) and rename.
- * @param dir_mode If non-zero and parent directory is newly created, applies chmod(dir_mode) to it.
+ * @brief Atomically writes a byte buffer to target filepath using openat(O_CREAT|O_EXCL|O_NOFOLLOW),
+ *        fchmod, fsync, renameat, and dir fsync.
+ * @param dir_mode If non-zero, enforces chmod(dir_mode) and ownership on parent directory (excluding root/tmp/HOME).
  */
 bool atomic_write_file(
     const std::string& filepath,
     const char* data,
     size_t size,
-    unsigned int file_mode = 0644,
+    unsigned int file_mode = 0600,
     unsigned int dir_mode = 0,
+    std::string* error_out = nullptr
+);
+
+/**
+ * @brief Opens the per-user instance lockfile securely (O_NOFOLLOW | O_CLOEXEC, owner & regular file checks).
+ * @param create If true, creates the lock directory and file when missing.
+ * @return Open file descriptor on success, or -1 on error.
+ */
+int open_instance_lockfile(
+    bool create,
+    std::string* path_out = nullptr,
     std::string* error_out = nullptr
 );
 
@@ -143,7 +155,7 @@ public:
     std::string resolve_embeddings_path() const;
 
 private:
-    std::string base_dir_ = ".";
+    std::string base_dir_;
     std::string configured_desktop_environment_ = "auto";
     std::string loaded_config_path_;
     std::string explicit_config_path_;

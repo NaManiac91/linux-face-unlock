@@ -13,7 +13,9 @@
 #include "power_monitor.hpp"
 #include "dbus_listener.hpp"
 
+#include <atomic>
 #include <memory>
+#include <string>
 #include <vector>
 #include <opencv2/core.hpp>
 
@@ -22,6 +24,9 @@ public:
     explicit LinuxFaceUnlockDaemon(const std::string& config_path = "");
     ~LinuxFaceUnlockDaemon();
 
+    LinuxFaceUnlockDaemon(const LinuxFaceUnlockDaemon&) = delete;
+    LinuxFaceUnlockDaemon& operator=(const LinuxFaceUnlockDaemon&) = delete;
+
     /**
      * @brief Initializes biometrics engine, loads enrolled templates, and acquires lock.
      */
@@ -29,8 +34,9 @@ public:
 
     /**
      * @brief Starts daemon loop monitoring screen lock states.
+     * @return True on clean shutdown, False if initialization failed.
      */
-    void run();
+    bool run();
 
     /**
      * @brief Stops daemon loop gracefully upon signal.
@@ -48,19 +54,23 @@ public:
     bool trigger_unlock();
 
 private:
-    void acquire_instance_lock();
+    bool should_continue() const;
+    bool acquire_instance_lock();
     void release_instance_lock();
 
     AppConfig config_;
+    std::string config_path_;
     std::unique_ptr<FaceEngine> engine_;
     std::vector<cv::Mat> enrolled_embeddings_;
     X11Monitor x11_monitor_;
     std::unique_ptr<DBusListener> dbus_listener_;
 
-    bool running_ = true;
+    std::atomic<bool> running_{true};
     int lock_fd_ = -1;
     bool is_locked_ = false;
     int failed_attempts_ = 0;
+    int total_failed_attempts_ = 0;
+    bool lock_cycle_exhausted_ = false;
     bool display_was_active_ = true;
     bool lid_was_closed_ = false;
     long last_idle_ms_ = 0;

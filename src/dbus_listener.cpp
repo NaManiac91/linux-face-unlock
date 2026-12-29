@@ -1,17 +1,38 @@
 /**
  * @file dbus_listener.cpp
- * @brief Implementation of D-Bus signal monitoring and lock query.
+ * @brief Implementation of D-Bus signal monitoring and shell-free lock query.
  *
  * Licensed under the GNU General Public License v3.0.
  */
 
 #include "dbus_listener.hpp"
+#include "process_utils.hpp"
 
-#include <iostream>
-#include <array>
-#include <memory>
-#include <cstdio>
 #include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <vector>
+
+namespace {
+
+std::string to_lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+void set_cloexec(int fd) {
+    if (fd < 0) return;
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+} // namespace
 
 DBusListener::DBusListener(
     const std::string& destination,
@@ -22,54 +43,201 @@ DBusListener::DBusListener(
     object_path_(object_path),
     interface_name_(interface_name),
     query_command_(query_command) {
-    DBusError err;
-    dbus_error_init(&err);
+    valid_destination_ = !destination_.empty() && dbus_validate_bus_name(destination_.c_str(), nullptr) != FALSE;
+    valid_path_ = !object_path_.empty() && dbus_validate_path(object_path_.c_str(), nullptr) != FALSE;
+    valid_interface_ = !interface_name_.empty() && dbus_validate_interface(interface_name_.c_str(), nullptr) != FALSE;
 
-    conn_ = dbus_bus_get(DBUS_BUS_SESSION, &err);
-    if (dbus_error_is_set(&err) || !conn_) {
-        std::cerr << "[WARN] D-Bus session connection failed: " 
-                  << (err.message ? err.message : "unknown error") << "\n";
-        dbus_error_free(&err);
-        conn_ = nullptr;
-        return;
+    if (!destination_.empty() && !valid_destination_) {
+        std::cerr << "[WARN] Ignoring invalid D-Bus destination: " << destination_ << "\n";
+    }
+    if (!object_path_.empty() && !valid_path_) {
+        std::cerr << "[WARN] Ignoring invalid D-Bus object path: " << object_path_ << "\n";
+    }
+    if (!interface_name_.empty() && !valid_interface_) {
+        std::cerr << "[WARN] Ignoring invalid D-Bus interface: " << interface_name_ << "\n";
     }
 
-    std::string rule = "type='signal',interface='" + interface_name_ + "',member='ActiveChanged'";
-    dbus_bus_add_match(conn_, rule.c_str(), &err);
-    dbus_connection_flush(conn_);
-
-    if (dbus_error_is_set(&err)) {
-        std::cerr << "[WARN] Failed to add D-Bus match rule: " << err.message << "\n";
-        dbus_error_free(&err);
-    }
+    connect_bus();
 }
 
 DBusListener::~DBusListener() {
+    disconnect_bus();
+}
+
+void DBusListener::disconnect_bus() {
+    destination_owner_.clear();
     if (conn_) {
+        // Shared session bus connection from dbus_bus_get(): unref only, never close.
         dbus_connection_unref(conn_);
         conn_ = nullptr;
     }
 }
 
+bool DBusListener::is_connected() const {
+    return conn_ != nullptr && dbus_connection_get_is_connected(conn_) != FALSE;
+}
+
+bool DBusListener::connect_bus() {
+    disconnect_bus();
+
+    DBusError err;
+    dbus_error_init(&err);
+
+    conn_ = dbus_bus_get(DBUS_BUS_SESSION, &err);
+    if (dbus_error_is_set(&err) || !conn_) {
+        std::cerr << "[WARN] D-Bus session connection failed: "
+                  << (err.message ? err.message : "unknown error") << "\n";
+        dbus_error_free(&err);
+        conn_ = nullptr;
+        return false;
+    }
+
+    int bus_fd = -1;
+    if (dbus_connection_get_unix_fd(conn_, &bus_fd)) {
+        set_cloexec(bus_fd);
+    }
+
+    if (valid_interface_) {
+        std::string rule = "type='signal',interface='" + interface_name_ + "',member='ActiveChanged'";
+        if (valid_path_) {
+            rule += ",path='" + object_path_ + "'";
+        }
+        dbus_bus_add_match(conn_, rule.c_str(), &err);
+        if (dbus_error_is_set(&err)) {
+            std::cerr << "[WARN] Failed to add D-Bus ActiveChanged match rule: " << err.message << "\n";
+            dbus_error_free(&err);
+        }
+    }
+
+    if (valid_destination_) {
+        std::string owner_rule =
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+            "member='NameOwnerChanged',arg0='" + destination_ + "'";
+        dbus_bus_add_match(conn_, owner_rule.c_str(), &err);
+        if (dbus_error_is_set(&err)) {
+            std::cerr << "[WARN] Failed to add D-Bus NameOwnerChanged match rule: " << err.message << "\n";
+            dbus_error_free(&err);
+        }
+        refresh_destination_owner();
+    }
+
+    dbus_connection_flush(conn_);
+    return true;
+}
+
+bool DBusListener::reconnect() {
+    if (is_connected()) {
+        return true;
+    }
+    return connect_bus();
+}
+
+void DBusListener::refresh_destination_owner() {
+    destination_owner_.clear();
+    if (!is_connected() || !valid_destination_) {
+        return;
+    }
+
+    DBusError err;
+    dbus_error_init(&err);
+
+    DBusMessage* msg = dbus_message_new_method_call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetNameOwner"
+    );
+    if (!msg) {
+        return;
+    }
+    const char* dest_c = destination_.c_str();
+    if (!dbus_message_append_args(msg, DBUS_TYPE_STRING, &dest_c, DBUS_TYPE_INVALID)) {
+        dbus_message_unref(msg);
+        return;
+    }
+
+    DBusMessage* reply = dbus_connection_send_with_reply_and_block(conn_, msg, 300, &err);
+    dbus_message_unref(msg);
+    if (reply) {
+        const char* owner = nullptr;
+        if (dbus_message_get_args(reply, &err, DBUS_TYPE_STRING, &owner, DBUS_TYPE_INVALID) && owner) {
+            destination_owner_ = owner;
+        }
+        dbus_message_unref(reply);
+    }
+    if (dbus_error_is_set(&err)) {
+        dbus_error_free(&err);
+    }
+}
+
 bool DBusListener::check_signal(bool& is_locked) {
-    if (!conn_) return false;
+    if (!is_connected()) {
+        if (conn_) {
+            disconnect_bus();
+        }
+        return false;
+    }
 
     // Non-blocking read from socket
     dbus_connection_read_write(conn_, 0);
+    if (!is_connected()) {
+        disconnect_bus();
+        return false;
+    }
 
     bool received_signal = false;
     DBusMessage* msg = nullptr;
 
     while ((msg = dbus_connection_pop_message(conn_)) != nullptr) {
-        if (dbus_message_is_signal(msg, interface_name_.c_str(), "ActiveChanged")) {
+        if (valid_destination_ &&
+            dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged")) {
+            const char* name = nullptr;
+            const char* old_owner = nullptr;
+            const char* new_owner = nullptr;
             DBusError err;
             dbus_error_init(&err);
-            dbus_bool_t val = FALSE;
-            if (dbus_message_get_args(msg, &err, DBUS_TYPE_BOOLEAN, &val, DBUS_TYPE_INVALID)) {
-                is_locked = (val != FALSE);
-                received_signal = true;
-            } else {
+            if (dbus_message_get_args(
+                    msg,
+                    &err,
+                    DBUS_TYPE_STRING, &name,
+                    DBUS_TYPE_STRING, &old_owner,
+                    DBUS_TYPE_STRING, &new_owner,
+                    DBUS_TYPE_INVALID
+                ) && name && destination_ == name) {
+                destination_owner_ = (new_owner && new_owner[0] != '\0') ? new_owner : "";
+            } else if (dbus_error_is_set(&err)) {
                 dbus_error_free(&err);
+            }
+            dbus_message_unref(msg);
+            continue;
+        }
+
+        if (valid_interface_ &&
+            dbus_message_is_signal(msg, interface_name_.c_str(), "ActiveChanged")) {
+            bool path_ok = !valid_path_ || dbus_message_has_path(msg, object_path_.c_str());
+            bool sender_ok = true;
+            if (valid_destination_) {
+                if (destination_owner_.empty()) {
+                    refresh_destination_owner();
+                }
+                const char* sender = dbus_message_get_sender(msg);
+                if (!destination_owner_.empty()) {
+                    sender_ok = (sender != nullptr && destination_owner_ == sender);
+                } else {
+                    sender_ok = false;
+                }
+            }
+
+            if (path_ok && sender_ok) {
+                DBusError err;
+                dbus_error_init(&err);
+                dbus_bool_t val = FALSE;
+                if (dbus_message_get_args(msg, &err, DBUS_TYPE_BOOLEAN, &val, DBUS_TYPE_INVALID)) {
+                    is_locked = (val != FALSE);
+                    received_signal = true;
+                } else {
+                    dbus_error_free(&err);
+                }
             }
         }
         dbus_message_unref(msg);
@@ -79,7 +247,7 @@ bool DBusListener::check_signal(bool& is_locked) {
 }
 
 bool DBusListener::query_screen_locked() {
-    if (conn_) {
+    if (is_connected() && valid_destination_ && valid_path_ && valid_interface_) {
         DBusError err;
         dbus_error_init(&err);
 
@@ -103,35 +271,28 @@ bool DBusListener::query_screen_locked() {
                 dbus_message_unref(reply);
             }
         }
-        dbus_error_free(&err);
+        if (dbus_error_is_set(&err)) {
+            dbus_error_free(&err);
+        }
+    } else if (conn_ && !is_connected()) {
+        disconnect_bus();
     }
 
-    // Fallback: command query via query_command_
+    // Fallback: shell-free command execution via posix_spawnp
     if (!query_command_.empty()) {
-        try {
-            std::array<char, 128> buffer;
-            std::string result;
-            struct PipeDeleter {
-                void operator()(FILE* f) const { if (f) pclose(f); }
-            };
-            std::string cmd = "LC_ALL=C " + query_command_ + " 2>/dev/null";
-            std::unique_ptr<FILE, PipeDeleter> pipe(
-                popen(cmd.c_str(), "r")
-            );
-            if (pipe) {
-                while (fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
-                    result += buffer.data();
-                }
-                std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-                if (result.find("attivo") != std::string::npos || result.find("is active") != std::string::npos) {
-                    if (result.find("inattivo") == std::string::npos && result.find("is inactive") == std::string::npos) {
-                        return true;
-                    }
-                }
-            }
-        } catch (...) {}
+        std::vector<std::string> argv;
+        if (!tokenize_command(query_command_, argv)) {
+            return false;
+        }
+        CommandResult res = run_command_argv(argv, 2.0, true, true, 16384);
+        if (!res.succeeded()) {
+            return false;
+        }
+        std::string lower = to_lower_ascii(res.stdout_text);
+        if (lower.find("is active") != std::string::npos &&
+            lower.find("is inactive") == std::string::npos) {
+            return true;
+        }
     }
 
     return false;

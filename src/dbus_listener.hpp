@@ -21,10 +21,18 @@ public:
     );
     ~DBusListener();
 
+    DBusListener(const DBusListener&) = delete;
+    DBusListener& operator=(const DBusListener&) = delete;
+
     /**
-     * @brief Checks if connection to D-Bus session bus is established.
+     * @brief Checks if connection to D-Bus session bus is established and currently connected.
      */
-    bool is_connected() const { return conn_ != nullptr; }
+    bool is_connected() const;
+
+    /**
+     * @brief Reconnects to the D-Bus session bus if disconnected.
+     */
+    bool reconnect();
 
     /**
      * @brief Checks pending messages for incoming ActiveChanged signals non-blockingly.
@@ -44,10 +52,18 @@ public:
     const std::string& query_command() const { return query_command_; }
 
 private:
+    bool connect_bus();
+    void disconnect_bus();
+    void refresh_destination_owner();
+
     std::string destination_;
     std::string object_path_;
     std::string interface_name_;
     std::string query_command_;
+    std::string destination_owner_;
+    bool valid_destination_ = false;
+    bool valid_path_ = false;
+    bool valid_interface_ = false;
     DBusConnection* conn_ = nullptr;
 };
 

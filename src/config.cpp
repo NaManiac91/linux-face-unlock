@@ -6,6 +6,7 @@
  */
 
 #include "config.hpp"
+#include "process_utils.hpp"
 
 #include <iostream>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -23,6 +25,124 @@
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
+
+namespace {
+
+constexpr size_t MAX_CONFIG_FILE_BYTES = 256 * 1024;
+
+bool has_parent_traversal(const fs::path& p) {
+    for (const auto& part : p) {
+        if (part == "..") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_within_dir(const fs::path& candidate, const fs::path& root) {
+    auto c_it = candidate.begin();
+    auto r_it = root.begin();
+    for (; r_it != root.end(); ++r_it, ++c_it) {
+        if (c_it == candidate.end() || *c_it != *r_it) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_safe_dbus_token(const std::string& s, bool is_path) {
+    if (s.empty() || s.size() > 255) {
+        return false;
+    }
+    if (is_path && s[0] != '/') {
+        return false;
+    }
+    for (unsigned char c : s) {
+        bool ok = std::isalnum(c) || c == '.' || c == '_' || c == '-';
+        if (is_path) {
+            ok = std::isalnum(c) || c == '/' || c == '_';
+        }
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_fourcc_str(const std::string& fourcc) {
+    if (fourcc.size() != 4) {
+        return false;
+    }
+    for (unsigned char c : fourcc) {
+        if (!std::isalnum(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string random_suffix() {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::random_device rd;
+    std::string out(16, '0');
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = kHex[rd() & 0xF];
+    }
+    return out;
+}
+
+bool read_regular_file_bounded(const std::string& filepath, size_t max_bytes, std::string& out, std::string* error_out) {
+    int fd = open(filepath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (error_out) *error_out = std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        if (error_out) *error_out = std::strerror(errno);
+        close(fd);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (error_out) *error_out = "Not a regular file";
+        close(fd);
+        return false;
+    }
+    if (st.st_size < 0 || static_cast<size_t>(st.st_size) > max_bytes) {
+        if (error_out) *error_out = "File exceeds maximum allowed size";
+        close(fd);
+        return false;
+    }
+
+    out.clear();
+    out.reserve(static_cast<size_t>(st.st_size));
+    char buf[4096];
+    while (true) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (out.size() + static_cast<size_t>(n) > max_bytes) {
+                if (error_out) *error_out = "File exceeds maximum allowed size";
+                close(fd);
+                out.clear();
+                return false;
+            }
+            out.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            if (error_out) *error_out = std::strerror(errno);
+            close(fd);
+            out.clear();
+            return false;
+        }
+    }
+    close(fd);
+    return true;
+}
+
+} // namespace
 
 static std::string get_user_home() {
     const char* home = getenv("HOME");
@@ -44,32 +164,77 @@ bool atomic_write_file(
     unsigned int dir_mode,
     std::string* error_out
 ) {
-    if (filepath.empty()) {
-        if (error_out) *error_out = "Empty target filepath";
+    if (filepath.empty() || filepath.find('\0') != std::string::npos) {
+        if (error_out) *error_out = "Invalid target filepath";
         return false;
     }
 
     fs::path p(filepath);
+    std::string base_name = p.filename().string();
+    if (base_name.empty() || base_name == "." || base_name == "..") {
+        if (error_out) *error_out = "Target filepath must name a file";
+        return false;
+    }
+
+    fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
     std::error_code ec;
     if (p.has_parent_path()) {
-        bool existed = fs::exists(p.parent_path(), ec);
-        fs::create_directories(p.parent_path(), ec);
+        fs::create_directories(parent, ec);
         if (ec) {
             if (error_out) *error_out = "Cannot create directory: " + ec.message();
             return false;
         }
-        if (!existed && dir_mode != 0) {
-            chmod(p.parent_path().c_str(), static_cast<mode_t>(dir_mode));
+    }
+
+    int dir_fd = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) {
+        if (error_out) *error_out = std::string("Cannot open parent directory safely: ") + std::strerror(errno);
+        return false;
+    }
+
+    struct stat dst{};
+    if (fstat(dir_fd, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (error_out) *error_out = "Parent path is not a valid directory";
+        close(dir_fd);
+        return false;
+    }
+
+    if (dir_mode != 0 && p.has_parent_path() && parent != fs::path(".") && dst.st_uid == getuid()) {
+        std::string parent_norm = fs::weakly_canonical(parent, ec).string();
+        std::string user_home = get_user_home();
+        std::string home_norm = user_home.empty() ? "" : fs::weakly_canonical(user_home, ec).string();
+        bool is_shared_root = (parent_norm == "/" || parent_norm == "/tmp" || parent_norm == "/var/tmp" ||
+                               (!home_norm.empty() && parent_norm == home_norm) ||
+                               (dst.st_mode & S_ISVTX) != 0);
+        if (!is_shared_root) {
+            if (fchmod(dir_fd, static_cast<mode_t>(dir_mode)) != 0) {
+                if (error_out) *error_out = std::string("fchmod on parent directory failed: ") + std::strerror(errno);
+                close(dir_fd);
+                return false;
+            }
         }
     }
 
-    std::string tmpl_str = filepath + ".tmp.XXXXXX";
-    std::vector<char> tmpl(tmpl_str.begin(), tmpl_str.end());
-    tmpl.push_back('\0');
-
-    int fd = mkstemp(tmpl.data());
+    std::string tmp_name;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        tmp_name = "." + base_name + ".tmp." + random_suffix();
+        fd = openat(
+            dir_fd,
+            tmp_name.c_str(),
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            static_cast<mode_t>(file_mode)
+        );
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            break;
+        }
+    }
     if (fd < 0) {
-        if (error_out) *error_out = std::string("mkstemp failed: ") + std::strerror(errno);
+        if (error_out) *error_out = std::string("Temporary file creation failed: ") + std::strerror(errno);
+        close(dir_fd);
         return false;
     }
 
@@ -82,7 +247,8 @@ bool atomic_write_file(
             }
             if (error_out) *error_out = std::string("Write error: ") + std::strerror(errno);
             close(fd);
-            unlink(tmpl.data());
+            unlinkat(dir_fd, tmp_name.c_str(), 0);
+            close(dir_fd);
             return false;
         }
         written += static_cast<size_t>(n);
@@ -91,24 +257,140 @@ bool atomic_write_file(
     if (fchmod(fd, static_cast<mode_t>(file_mode)) != 0) {
         if (error_out) *error_out = std::string("fchmod failed: ") + std::strerror(errno);
         close(fd);
-        unlink(tmpl.data());
+        unlinkat(dir_fd, tmp_name.c_str(), 0);
+        close(dir_fd);
+        return false;
+    }
+
+    if (fsync(fd) != 0) {
+        if (error_out) *error_out = std::string("fsync failed: ") + std::strerror(errno);
+        close(fd);
+        unlinkat(dir_fd, tmp_name.c_str(), 0);
+        close(dir_fd);
         return false;
     }
 
     if (close(fd) != 0) {
         if (error_out) *error_out = std::string("close failed: ") + std::strerror(errno);
-        unlink(tmpl.data());
+        unlinkat(dir_fd, tmp_name.c_str(), 0);
+        close(dir_fd);
         return false;
     }
 
-    fs::rename(tmpl.data(), filepath, ec);
-    if (ec) {
-        unlink(tmpl.data());
-        if (error_out) *error_out = "Atomic rename failed: " + ec.message();
+    if (renameat(dir_fd, tmp_name.c_str(), dir_fd, base_name.c_str()) != 0) {
+        if (error_out) *error_out = std::string("Atomic renameat failed: ") + std::strerror(errno);
+        unlinkat(dir_fd, tmp_name.c_str(), 0);
+        close(dir_fd);
         return false;
     }
 
+    if (fsync(dir_fd) != 0 && errno != EINVAL && errno != EROFS) {
+        if (error_out) *error_out = std::string("Directory fsync failed: ") + std::strerror(errno);
+        close(dir_fd);
+        return false;
+    }
+
+    close(dir_fd);
     return true;
+}
+
+int open_instance_lockfile(bool create, std::string* path_out, std::string* error_out) {
+    uid_t uid = getuid();
+    std::string lock_dir;
+    bool enforce_dir_mode = false;
+
+    const char* xdg_runtime = getenv("XDG_RUNTIME_DIR");
+    if (xdg_runtime && xdg_runtime[0] != '\0' && xdg_runtime[0] == '/') {
+        struct stat st{};
+        if (stat(xdg_runtime, &st) == 0 && S_ISDIR(st.st_mode) &&
+            st.st_uid == uid && (st.st_mode & 0077) == 0) {
+            lock_dir = xdg_runtime;
+        }
+    }
+
+    if (lock_dir.empty()) {
+        std::string user_home = get_user_home();
+        if (!user_home.empty()) {
+            lock_dir = user_home + "/.cache/linux-face-unlock";
+        } else {
+            lock_dir = "/tmp/linux-face-unlock-" + std::to_string(uid);
+        }
+        enforce_dir_mode = true;
+    }
+
+    std::string lock_name = "linux-face-unlock-" + std::to_string(uid) + ".lock";
+    std::string full_path = lock_dir + "/" + lock_name;
+    if (path_out) {
+        *path_out = full_path;
+    }
+
+    if (create && enforce_dir_mode) {
+        std::error_code ec;
+        fs::create_directories(lock_dir, ec);
+        if (ec) {
+            if (error_out) *error_out = "Cannot create lock directory: " + ec.message();
+            return -1;
+        }
+    }
+
+    int dir_fd = open(lock_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) {
+        if (error_out) *error_out = std::string("Cannot open lock directory: ") + std::strerror(errno);
+        return -1;
+    }
+
+    struct stat dst{};
+    if (fstat(dir_fd, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != uid) {
+        if (error_out) *error_out = "Lock directory is not owned by the current user";
+        close(dir_fd);
+        return -1;
+    }
+
+    if (enforce_dir_mode) {
+        if (create) {
+            if (fchmod(dir_fd, 0700) != 0) {
+                if (error_out) *error_out = std::string("Failed to secure lock directory: ") + std::strerror(errno);
+                close(dir_fd);
+                return -1;
+            }
+        } else if ((dst.st_mode & 0077) != 0) {
+            if (error_out) *error_out = "Lock directory has insecure permissions";
+            close(dir_fd);
+            return -1;
+        }
+    } else if ((dst.st_mode & 0077) != 0) {
+        if (error_out) *error_out = "Runtime lock directory has insecure permissions";
+        close(dir_fd);
+        return -1;
+    }
+
+    int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC | (create ? O_CREAT : 0);
+    int fd = openat(dir_fd, lock_name.c_str(), flags, 0600);
+    close(dir_fd);
+    if (fd < 0) {
+        if (error_out) *error_out = std::string("Cannot open lockfile: ") + std::strerror(errno);
+        return -1;
+    }
+
+    struct stat fst{};
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_uid != uid) {
+        if (error_out) *error_out = "Lockfile must be a regular file owned by the current user";
+        close(fd);
+        return -1;
+    }
+    if (create) {
+        if (fchmod(fd, 0600) != 0) {
+            if (error_out) *error_out = std::string("Failed to set lockfile permissions: ") + std::strerror(errno);
+            close(fd);
+            return -1;
+        }
+    } else if ((fst.st_mode & 0077) != 0) {
+        if (error_out) *error_out = "Lockfile has insecure permissions";
+        close(fd);
+        return -1;
+    }
+
+    return fd;
 }
 
 static std::string to_lower_str(std::string s) {
@@ -237,7 +519,7 @@ void AppConfig::validate() {
     camera.width = std::clamp(camera.width, 160, 3840);
     camera.height = std::clamp(camera.height, 120, 2160);
     camera.fps = std::clamp(camera.fps, 1, 120);
-    if (camera.fourcc.size() != 4) {
+    if (!is_valid_fourcc_str(camera.fourcc)) {
         camera.fourcc = "MJPG";
     }
 
@@ -252,12 +534,50 @@ void AppConfig::validate() {
 
     camera.capture_timeout_seconds = sanitize_double(camera.capture_timeout_seconds, 5.0, 0.5, 60.0);
 
-    biometrics.detection_threshold = sanitize_float(biometrics.detection_threshold, 0.7f, 0.1f, 0.99f);
-    biometrics.cosine_similarity_threshold = sanitize_float(biometrics.cosine_similarity_threshold, 0.42f, 0.10f, 0.95f);
-    biometrics.consecutive_matches_required = std::clamp(biometrics.consecutive_matches_required, 1, 10);
+    biometrics.detection_threshold = sanitize_float(biometrics.detection_threshold, 0.7f, 0.3f, 0.99f);
+    biometrics.cosine_similarity_threshold = sanitize_float(biometrics.cosine_similarity_threshold, 0.42f, 0.36f, 0.95f);
+    if (biometrics.cosine_similarity_threshold < 0.40f) {
+        std::cerr << "[WARN] cosine_similarity_threshold (" << biometrics.cosine_similarity_threshold
+                  << ") is low and may increase false accepts.\n";
+    }
+    biometrics.consecutive_matches_required = std::clamp(biometrics.consecutive_matches_required, 2, 10);
     biometrics.min_brightness = sanitize_float(biometrics.min_brightness, 30.0f, 0.0f, 255.0f);
+    if (biometrics.min_brightness < 10.0f) {
+        std::cerr << "[WARN] min_brightness (" << biometrics.min_brightness << ") is very low.\n";
+    }
     biometrics.min_sharpness_laplacian_var = sanitize_float(biometrics.min_sharpness_laplacian_var, 45.0f, 0.0f, 2000.0f);
+    if (biometrics.min_sharpness_laplacian_var < 20.0f) {
+        std::cerr << "[WARN] min_sharpness_laplacian_var (" << biometrics.min_sharpness_laplacian_var << ") is very low.\n";
+    }
     biometrics.samples_to_enroll = std::clamp(biometrics.samples_to_enroll, 3, 20);
+
+    if (!unlock.primary_command.empty() && !is_valid_command(unlock.primary_command)) {
+        std::cerr << "[WARN] Invalid unlock.primary_command (empty argv[0] or NUL byte); clearing.\n";
+        unlock.primary_command.clear();
+    }
+    if (!unlock.fallback_command.empty() && !is_valid_command(unlock.fallback_command)) {
+        std::cerr << "[WARN] Invalid unlock.fallback_command (empty argv[0] or NUL byte); clearing.\n";
+        unlock.fallback_command.clear();
+    }
+    if (!unlock.query_command.empty()) {
+        std::vector<std::string> qtoks;
+        if (!tokenize_command(unlock.query_command, qtoks)) {
+            std::cerr << "[WARN] Invalid unlock.query_command; clearing.\n";
+            unlock.query_command.clear();
+        }
+    }
+    if (!unlock.screensaver_dbus_dest.empty() && !is_safe_dbus_token(unlock.screensaver_dbus_dest, false)) {
+        std::cerr << "[WARN] Invalid screensaver_dbus_dest; clearing.\n";
+        unlock.screensaver_dbus_dest.clear();
+    }
+    if (!unlock.screensaver_dbus_interface.empty() && !is_safe_dbus_token(unlock.screensaver_dbus_interface, false)) {
+        std::cerr << "[WARN] Invalid screensaver_dbus_interface; clearing.\n";
+        unlock.screensaver_dbus_interface.clear();
+    }
+    if (!unlock.screensaver_dbus_path.empty() && !is_safe_dbus_token(unlock.screensaver_dbus_path, true)) {
+        std::cerr << "[WARN] Invalid screensaver_dbus_path; clearing.\n";
+        unlock.screensaver_dbus_path.clear();
+    }
 
     unlock.retry_delay_seconds = sanitize_double(unlock.retry_delay_seconds, 3.0, 0.5, 120.0);
     unlock.standby_delay_seconds = sanitize_double(unlock.standby_delay_seconds, 30.0, 1.0, 600.0);
@@ -275,10 +595,14 @@ bool AppConfig::load(const std::string& custom_path) {
         std::error_code ec;
         if (fs::exists(custom_path, ec)) {
             config_file = custom_path;
+        } else {
+            std::cerr << "[ERROR] Specified config file not found: " << custom_path << "\n";
+            base_dir_.clear();
+            return false;
         }
     } else {
         std::string user_home = get_user_home();
-        std::vector<std::string> search_paths = {"config.json"};
+        std::vector<std::string> search_paths;
         if (!user_home.empty()) {
             search_paths.push_back(user_home + "/.config/linux-face-unlock/config.json");
             search_paths.push_back(user_home + "/.config/xfce-face-unlock/config.json");
@@ -299,7 +623,7 @@ bool AppConfig::load(const std::string& custom_path) {
 
     if (config_file.empty()) {
         std::cout << "[INFO] config.json not found in search paths. Using internal default values.\n";
-        base_dir_ = ".";
+        base_dir_.clear();
         std::cout << "[INFO] Desktop environment auto-detected: " << desktop_environment << "\n";
         return true;
     }
@@ -311,24 +635,32 @@ bool AppConfig::load(const std::string& custom_path) {
     }
 
     try {
-        std::ifstream f(config_file);
-        if (!f.is_open()) {
-            std::cerr << "[WARN] Unable to open config file: " << config_file << ". Using defaults.\n";
+        std::string raw_json;
+        std::string read_err;
+        if (!read_regular_file_bounded(config_file, MAX_CONFIG_FILE_BYTES, raw_json, &read_err)) {
+            std::cerr << "[WARN] Unable to read config file: " << config_file << " (" << read_err << "). Using defaults.\n";
             reset_defaults();
             loaded_config_path_.clear();
-            base_dir_ = ".";
+            base_dir_.clear();
             return false;
         }
 
-        json j;
-        f >> j;
+        json j = json::parse(raw_json);
+        if (!j.is_object()) {
+            std::cerr << "[ERROR] Config JSON root must be an object. Falling back to defaults.\n";
+            reset_defaults();
+            loaded_config_path_.clear();
+            base_dir_.clear();
+            return false;
+        }
 
         // Desktop environment selection
         if (j.contains("desktop_environment") && j["desktop_environment"].is_string()) {
             desktop_environment = j["desktop_environment"].get<std::string>();
             unlock.desktop_environment = desktop_environment;
         }
-        if (j.contains("unlock") && j["unlock"].contains("desktop_environment") && j["unlock"]["desktop_environment"].is_string()) {
+        if (j.contains("unlock") && j["unlock"].is_object() &&
+            j["unlock"].contains("desktop_environment") && j["unlock"]["desktop_environment"].is_string()) {
             desktop_environment = j["unlock"]["desktop_environment"].get<std::string>();
             unlock.desktop_environment = desktop_environment;
         }
@@ -424,7 +756,7 @@ bool AppConfig::load(const std::string& custom_path) {
         std::cerr << "[ERROR] Exception parsing config JSON: " << e.what() << ". Falling back to defaults.\n";
         reset_defaults();
         loaded_config_path_.clear();
-        base_dir_ = ".";
+        base_dir_.clear();
         return false;
     }
 }
@@ -437,32 +769,8 @@ std::string AppConfig::resolve_writable_config_path() const {
     std::string user_home = get_user_home();
     std::string user_cfg = user_home.empty() ? "" : (user_home + "/.config/linux-face-unlock/config.json");
 
-    if (!loaded_config_path_.empty()) {
-        std::error_code ec;
-        fs::path abs_loaded = fs::weakly_canonical(fs::absolute(loaded_config_path_, ec), ec);
-        std::string abs_str = abs_loaded.string();
-
-        // System paths must never be written directly by userspace GUI
-        static constexpr const char* kSystemPrefixes[] = {
-            "/usr/", "/etc/", "/lib/", "/opt/", "/var/", "/bin/", "/sbin/"
-        };
-        bool is_system_path = false;
-        for (const char* prefix : kSystemPrefixes) {
-            if (abs_str.rfind(prefix, 0) == 0) {
-                is_system_path = true;
-                break;
-            }
-        }
-
-        if (!is_system_path && !abs_str.empty()) {
-            if (!user_cfg.empty() && loaded_config_path_ == user_cfg) {
-                return loaded_config_path_;
-            }
-            if (fs::path(loaded_config_path_).filename() == "config.json" &&
-                access(loaded_config_path_.c_str(), W_OK) == 0) {
-                return loaded_config_path_;
-            }
-        }
+    if (!user_cfg.empty() && loaded_config_path_ == user_cfg) {
+        return loaded_config_path_;
     }
 
     return user_cfg;
@@ -523,7 +831,7 @@ bool AppConfig::save(const std::string& custom_path, std::string* error_out) {
     j["unlock"] = unlock_j;
 
     std::string content = j.dump(2) + "\n";
-    if (!atomic_write_file(target_path, content.data(), content.size(), 0644, 0700, error_out)) {
+    if (!atomic_write_file(target_path, content.data(), content.size(), 0600, 0700, error_out)) {
         return false;
     }
 
@@ -532,13 +840,21 @@ bool AppConfig::save(const std::string& custom_path, std::string* error_out) {
 }
 
 std::string AppConfig::resolve_path(const std::string& path) const {
-    if (path.empty()) return "";
-    if (fs::path(path).is_absolute()) {
+    if (path.empty() || path.find('\0') != std::string::npos) return "";
+    fs::path rel_path(path);
+    if (rel_path.is_absolute()) {
         return path;
+    }
+    if (has_parent_traversal(rel_path)) {
+        std::cerr << "[WARN] Rejecting relative path containing '..': " << path << "\n";
+        return "";
     }
 
     std::string user_home = get_user_home();
-    std::vector<std::string> search_roots = { base_dir_, "." };
+    std::vector<std::string> search_roots;
+    if (!base_dir_.empty()) {
+        search_roots.push_back(base_dir_);
+    }
     if (!user_home.empty()) {
         search_roots.push_back(user_home + "/.local/share/linux-face-unlock");
         search_roots.push_back(user_home + "/.local/share/xfce-face-unlock");
@@ -550,15 +866,28 @@ std::string AppConfig::resolve_path(const std::string& path) const {
 
     std::error_code ec;
     for (const auto& root : search_roots) {
-        fs::path p = fs::path(root) / path;
-        if (fs::exists(p, ec)) {
-            fs::path canonical = fs::canonical(p, ec);
-            return ec ? p.string() : canonical.string();
+        fs::path root_canon = fs::canonical(root, ec);
+        if (ec) {
+            ec.clear();
+            continue;
         }
+        fs::path p = root_canon / rel_path;
+        if (fs::exists(p, ec) && !ec) {
+            fs::path canonical = fs::canonical(p, ec);
+            if (!ec && is_within_dir(canonical, root_canon)) {
+                return canonical.string();
+            }
+        }
+        ec.clear();
     }
 
-    // Return relative to base_dir as fallback
-    return (fs::path(base_dir_) / path).string();
+    if (!base_dir_.empty()) {
+        return (fs::path(base_dir_) / rel_path).string();
+    }
+    if (!user_home.empty()) {
+        return (fs::path(user_home) / ".local/share/linux-face-unlock" / rel_path).string();
+    }
+    return "";
 }
 
 std::string AppConfig::resolve_model_path(const std::string& model_filename) const {
@@ -566,41 +895,85 @@ std::string AppConfig::resolve_model_path(const std::string& model_filename) con
 }
 
 std::string AppConfig::resolve_embeddings_path() const {
-    if (fs::path(biometrics.embeddings_file).is_absolute()) {
-        return biometrics.embeddings_file;
-    }
-
-    std::string filename = fs::path(biometrics.embeddings_file).filename().string();
-    if (filename.empty()) {
-        filename = "user_embeddings.npy";
-    }
-
     std::string user_home = get_user_home();
-    std::error_code ec;
+    std::string default_dir = user_home.empty() ? "" : (user_home + "/.local/share/linux-face-unlock");
+    std::string legacy_dir = user_home.empty() ? "" : (user_home + "/.local/share/xfce-face-unlock");
 
-    if (!user_home.empty()) {
+    fs::path configured(biometrics.embeddings_file);
+    bool invalid = biometrics.embeddings_file.empty() ||
+                   biometrics.embeddings_file.find('\0') != std::string::npos ||
+                   has_parent_traversal(configured);
+
+    std::string filename = invalid ? "user_embeddings.npy" : configured.filename().string();
+    if (filename.empty() || filename == "." || filename == "..") {
+        filename = "user_embeddings.npy";
+        invalid = true;
+    }
+
+    std::error_code ec;
+    if (!invalid && configured.is_absolute()) {
+        fs::path norm_cfg = fs::weakly_canonical(configured, ec);
+        if (!ec) {
+            bool in_user_dir = false;
+            for (const auto& allowed : {default_dir, legacy_dir}) {
+                if (!allowed.empty()) {
+                    fs::path norm_allowed = fs::weakly_canonical(allowed, ec);
+                    if (!ec && is_within_dir(norm_cfg, norm_allowed)) {
+                        in_user_dir = true;
+                        break;
+                    }
+                    ec.clear();
+                }
+            }
+            if (in_user_dir || !explicit_config_path_.empty()) {
+                return norm_cfg.string();
+            }
+        }
+        std::cerr << "[WARN] Confining absolute embeddings_file to user data directory: " << filename << "\n";
+    } else if (invalid) {
+        std::cerr << "[WARN] Invalid embeddings_file path; using default user data directory.\n";
+    }
+
+    if (!default_dir.empty()) {
         // 1. Check standard XDG user data directory (~/.local/share/linux-face-unlock/<filename>)
-        std::string xdg_path = user_home + "/.local/share/linux-face-unlock/" + filename;
-        if (fs::exists(xdg_path, ec)) {
+        std::string xdg_path = default_dir + "/" + filename;
+        auto st = fs::symlink_status(xdg_path, ec);
+        if (!ec && fs::exists(st)) {
             return xdg_path;
         }
+        ec.clear();
 
         // 2. Check legacy XDG user data directory (~/.local/share/xfce-face-unlock/<filename>)
-        std::string legacy_xdg = user_home + "/.local/share/xfce-face-unlock/" + filename;
-        if (fs::exists(legacy_xdg, ec)) {
+        std::string legacy_xdg = legacy_dir + "/" + filename;
+        auto legacy_st = fs::symlink_status(legacy_xdg, ec);
+        if (!ec && fs::exists(legacy_st)) {
             return legacy_xdg;
         }
+        ec.clear();
     }
 
-    // 3. Check if candidate exists in any standard search root (e.g. data/user_embeddings.npy in local repo)
-    std::string candidate = resolve_path(biometrics.embeddings_file);
-    if (!candidate.empty() && fs::exists(candidate, ec)) {
-        return candidate;
+    // 3. Only when an explicit --config path was provided, check relative to that config's directory
+    if (!invalid && !explicit_config_path_.empty() && !base_dir_.empty()) {
+        fs::path base_canon = fs::canonical(base_dir_, ec);
+        if (!ec) {
+            fs::path candidate = base_canon / configured;
+            auto cand_st = fs::symlink_status(candidate, ec);
+            if (!ec && fs::exists(cand_st)) {
+                fs::path cand_canon = fs::canonical(candidate, ec);
+                if (!ec && is_within_dir(cand_canon, base_canon)) {
+                    return cand_canon.string();
+                }
+            }
+        }
+        ec.clear();
     }
 
     // 4. Default to standard XDG data directory for enrollment and daemon runtime
-    if (!user_home.empty()) {
-        return user_home + "/.local/share/linux-face-unlock/" + filename;
+    if (!default_dir.empty()) {
+        return default_dir + "/" + filename;
     }
-    return (fs::path(base_dir_) / biometrics.embeddings_file).string();
+    if (!base_dir_.empty()) {
+        return (fs::path(base_dir_) / filename).string();
+    }
+    return filename;
 }

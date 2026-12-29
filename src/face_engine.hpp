@@ -51,17 +51,28 @@ public:
     ) const;
 
     /**
-     * @brief Loads biometric embeddings from file (supports NumPy .npy format or raw binary).
+     * @brief Validates that a detected face bounding box meets minimum pixel dimensions.
+     */
+    static bool is_face_size_valid(const cv::Mat& face_row, int frame_width, int frame_height);
+
+    /**
+     * @brief Validates that an embedding is 128-D CV_32F with finite values and non-zero norm.
+     */
+    static bool is_embedding_valid(const cv::Mat& emb);
+
+    /**
+     * @brief Loads biometric embeddings strictly from a validated NumPy .npy (v1/v2/v3) file.
+     *        Rejects symlinks, non-regular files, insecure permissions, oversized files, and raw binary.
      */
     static std::vector<cv::Mat> load_embeddings(const std::string& filepath);
 
     /**
-     * @brief Saves biometric embeddings to file atomically with secure 0600 file permissions.
+     * @brief Saves biometric embeddings to file atomically with secure 0600 file / 0700 dir permissions.
      */
     static bool save_embeddings(const std::string& filepath, const std::vector<cv::Mat>& embeddings);
 
     /**
-     * @brief Deletes stored biometric embeddings file if present.
+     * @brief Deletes stored biometric embeddings file or symlink if present.
      */
     static bool delete_embeddings(const std::string& filepath);
 

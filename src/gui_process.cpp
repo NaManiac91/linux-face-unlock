@@ -1,79 +1,160 @@
 /**
  * @file gui_process.cpp
- * @brief Implementation of asynchronous GSubprocess runner for Linux Face Unlock GUI.
+ * @brief Implementation of asynchronous bounded GSubprocess runner for Linux Face Unlock GUI.
  *
  * Licensed under the GNU General Public License v3.0.
  */
 
 #include "gui_process.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace {
 
-struct AsyncCmdContext {
-    std::shared_ptr<std::atomic<bool>> ui_alive;
-    std::function<void(const AsyncCommandResult&)> callback;
-};
+constexpr size_t MAX_SUBPROCESS_OUTPUT_BYTES = 64 * 1024;
 
-std::string bytes_to_valid_utf8(GBytes* bytes) {
-    if (!bytes) {
+std::string bytes_to_valid_utf8(const std::string& raw) {
+    if (raw.empty()) {
         return {};
     }
-    gsize size = 0;
-    const char* raw = static_cast<const char*>(g_bytes_get_data(bytes, &size));
-    if (!raw || size == 0) {
-        return {};
-    }
-    gchar* valid = g_utf8_make_valid(raw, static_cast<gssize>(size));
+    gchar* valid = g_utf8_make_valid(raw.data(), static_cast<gssize>(raw.size()));
     std::string result = valid ? valid : "";
     g_free(valid);
     return result;
 }
 
-void on_subprocess_communicate_done(GObject* source_object, GAsyncResult* res, gpointer user_data) {
-    auto* ctx = static_cast<AsyncCmdContext*>(user_data);
-    GSubprocess* proc = G_SUBPROCESS(source_object);
-
-    GBytes* stdout_bytes = nullptr;
-    GBytes* stderr_bytes = nullptr;
-    GError* error = nullptr;
-
-    gboolean ok = g_subprocess_communicate_finish(proc, res, &stdout_bytes, &stderr_bytes, &error);
-
+struct AsyncCmdContext {
+    GSubprocess* proc = nullptr;
+    GCancellable* cancellable = nullptr;
+    gulong cancel_handler_id = 0;
+    std::shared_ptr<std::atomic<bool>> ui_alive;
+    std::function<void(const AsyncCommandResult&)> callback;
+    GInputStream* stdout_stream = nullptr;
+    GInputStream* stderr_stream = nullptr;
+    std::string stdout_raw;
+    std::string stderr_raw;
+    char stdout_buf[4096]{};
+    char stderr_buf[4096]{};
+    int pending_ops = 0;
+    bool cancelled = false;
     AsyncCommandResult result;
-    result.launched = true;
+};
 
-    if (!ok) {
-        result.error_message = (error && error->message) ? error->message : "Subprocess communication error";
-        bool cancelled = (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED));
-        if (error) {
-            g_error_free(error);
-        }
-        if (stdout_bytes) g_bytes_unref(stdout_bytes);
-        if (stderr_bytes) g_bytes_unref(stderr_bytes);
+void on_cancelled(GCancellable*, gpointer user_data) {
+    auto* ctx = static_cast<AsyncCmdContext*>(user_data);
+    if (ctx && ctx->proc) {
+        g_subprocess_force_exit(ctx->proc);
+    }
+}
 
-        if (!cancelled && ctx->ui_alive && ctx->ui_alive->load() && ctx->callback) {
-            ctx->callback(result);
-        }
-        delete ctx;
+void finish_one_op(AsyncCmdContext* ctx) {
+    if (--ctx->pending_ops > 0) {
         return;
     }
 
-    result.stdout_text = bytes_to_valid_utf8(stdout_bytes);
-    result.stderr_text = bytes_to_valid_utf8(stderr_bytes);
-    if (stdout_bytes) g_bytes_unref(stdout_bytes);
-    if (stderr_bytes) g_bytes_unref(stderr_bytes);
-
-    if (g_subprocess_get_if_exited(proc)) {
-        result.exited = true;
-        result.exit_code = g_subprocess_get_exit_status(proc);
+    if (ctx->cancellable && ctx->cancel_handler_id != 0) {
+        g_cancellable_disconnect(ctx->cancellable, ctx->cancel_handler_id);
+        ctx->cancel_handler_id = 0;
     }
 
-    if (ctx->ui_alive && ctx->ui_alive->load() && ctx->callback) {
-        ctx->callback(result);
+    ctx->result.stdout_text = bytes_to_valid_utf8(ctx->stdout_raw);
+    ctx->result.stderr_text = bytes_to_valid_utf8(ctx->stderr_raw);
+
+    if (!ctx->cancelled && ctx->ui_alive && ctx->ui_alive->load() && ctx->callback) {
+        ctx->callback(ctx->result);
+    }
+
+    if (ctx->proc) {
+        g_object_unref(ctx->proc);
+        ctx->proc = nullptr;
+    }
+    if (ctx->cancellable) {
+        g_object_unref(ctx->cancellable);
+        ctx->cancellable = nullptr;
     }
     delete ctx;
+}
+
+struct StreamReadCtx {
+    AsyncCmdContext* parent;
+    bool is_stdout;
+};
+
+void start_stream_read(AsyncCmdContext* parent, bool is_stdout);
+
+void on_stream_read_done(GObject* source_object, GAsyncResult* res, gpointer user_data) {
+    auto* sctx = static_cast<StreamReadCtx*>(user_data);
+    AsyncCmdContext* ctx = sctx->parent;
+    bool is_stdout = sctx->is_stdout;
+    delete sctx;
+
+    GInputStream* stream = G_INPUT_STREAM(source_object);
+    GError* error = nullptr;
+    gssize n = g_input_stream_read_finish(stream, res, &error);
+
+    if (n > 0) {
+        std::string& dst = is_stdout ? ctx->stdout_raw : ctx->stderr_raw;
+        const char* buf = is_stdout ? ctx->stdout_buf : ctx->stderr_buf;
+        if (dst.size() < MAX_SUBPROCESS_OUTPUT_BYTES) {
+            size_t avail = MAX_SUBPROCESS_OUTPUT_BYTES - dst.size();
+            dst.append(buf, std::min(avail, static_cast<size_t>(n)));
+        }
+        start_stream_read(ctx, is_stdout);
+        return;
+    }
+
+    if (n < 0) {
+        if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            ctx->cancelled = true;
+        } else if (error && error->message && ctx->result.error_message.empty()) {
+            ctx->result.error_message = error->message;
+        }
+        if (error) {
+            g_error_free(error);
+        }
+    }
+
+    finish_one_op(ctx);
+}
+
+void start_stream_read(AsyncCmdContext* parent, bool is_stdout) {
+    GInputStream* stream = is_stdout ? parent->stdout_stream : parent->stderr_stream;
+    char* buf = is_stdout ? parent->stdout_buf : parent->stderr_buf;
+    auto* sctx = new StreamReadCtx{parent, is_stdout};
+    g_input_stream_read_async(
+        stream,
+        buf,
+        4096,
+        G_PRIORITY_DEFAULT,
+        parent->cancellable,
+        on_stream_read_done,
+        sctx
+    );
+}
+
+void on_wait_done(GObject* source_object, GAsyncResult* res, gpointer user_data) {
+    auto* ctx = static_cast<AsyncCmdContext*>(user_data);
+    GSubprocess* proc = G_SUBPROCESS(source_object);
+    GError* error = nullptr;
+    gboolean ok = g_subprocess_wait_finish(proc, res, &error);
+
+    if (!ok) {
+        if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            ctx->cancelled = true;
+            g_subprocess_force_exit(proc);
+        } else if (error && error->message && ctx->result.error_message.empty()) {
+            ctx->result.error_message = error->message;
+        }
+        if (error) {
+            g_error_free(error);
+        }
+    } else if (g_subprocess_get_if_exited(proc)) {
+        ctx->result.exited = true;
+        ctx->result.exit_code = g_subprocess_get_exit_status(proc);
+    }
+
+    finish_one_op(ctx);
 }
 
 } // namespace
@@ -84,7 +165,7 @@ void run_command_async(
     std::shared_ptr<std::atomic<bool>> ui_alive,
     std::function<void(const AsyncCommandResult&)> callback
 ) {
-    if (args.empty()) {
+    if (args.empty() || args[0].empty()) {
         AsyncCommandResult res;
         res.error_message = "Empty command";
         if (ui_alive && ui_alive->load() && callback) {
@@ -119,7 +200,30 @@ void run_command_async(
         return;
     }
 
-    auto* ctx = new AsyncCmdContext{std::move(ui_alive), std::move(callback)};
-    g_subprocess_communicate_async(proc, nullptr, cancellable, on_subprocess_communicate_done, ctx);
-    g_object_unref(proc);
+    auto* ctx = new AsyncCmdContext{};
+    ctx->proc = proc;
+    ctx->cancellable = cancellable ? G_CANCELLABLE(g_object_ref(cancellable)) : nullptr;
+    ctx->ui_alive = std::move(ui_alive);
+    ctx->callback = std::move(callback);
+    ctx->result.launched = true;
+    ctx->stdout_stream = g_subprocess_get_stdout_pipe(proc);
+    ctx->stderr_stream = g_subprocess_get_stderr_pipe(proc);
+    ctx->pending_ops = 1 + (ctx->stdout_stream ? 1 : 0) + (ctx->stderr_stream ? 1 : 0);
+
+    if (ctx->cancellable) {
+        ctx->cancel_handler_id = g_cancellable_connect(
+            ctx->cancellable,
+            G_CALLBACK(on_cancelled),
+            ctx,
+            nullptr
+        );
+    }
+
+    if (ctx->stdout_stream) {
+        start_stream_read(ctx, true);
+    }
+    if (ctx->stderr_stream) {
+        start_stream_read(ctx, false);
+    }
+    g_subprocess_wait_async(proc, ctx->cancellable, on_wait_done, ctx);
 }

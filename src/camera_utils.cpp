@@ -1,21 +1,62 @@
 /**
  * @file camera_utils.cpp
- * @brief Implementation of camera opening and ambient frame validation.
+ * @brief Implementation of V4L2-only camera opening and ambient frame validation.
  *
  * Licensed under the GNU General Public License v3.0.
  */
 
 #include "camera_utils.hpp"
 
-#include <iostream>
-#include <fstream>
-#include <filesystem>
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <utility>
 #include <opencv2/imgproc.hpp>
 
 namespace fs = std::filesystem;
+
+namespace {
+
+bool is_valid_fourcc(const std::string& fourcc) {
+    if (fourcc.size() != 4) {
+        return false;
+    }
+    for (unsigned char c : fourcc) {
+        if (!std::isalnum(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_valid_camera_node(const std::string& device_path, fs::path* canonical_out = nullptr) {
+    if (device_path.empty() || device_path.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::error_code ec;
+    if (!fs::exists(device_path, ec) || ec) {
+        return false;
+    }
+    fs::path canonical = fs::canonical(device_path, ec);
+    if (ec) {
+        return false;
+    }
+    std::string canon_str = canonical.string();
+    if (canon_str.rfind("/dev/", 0) != 0) {
+        return false;
+    }
+    if (!fs::is_character_file(canonical, ec) || ec) {
+        return false;
+    }
+    if (canonical_out) {
+        *canonical_out = std::move(canonical);
+    }
+    return true;
+}
+
+} // namespace
 
 int parse_video_device_index(const std::string& filename) {
     constexpr const char* prefix = "video";
@@ -38,7 +79,7 @@ std::vector<CameraDeviceInfo> list_camera_devices() {
     std::vector<std::pair<int, CameraDeviceInfo>> found;
     std::error_code ec;
 
-    if (!fs::exists("/dev", ec)) {
+    if (!fs::exists("/dev", ec) || ec) {
         return {};
     }
 
@@ -90,29 +131,25 @@ std::vector<CameraDeviceInfo> list_camera_devices() {
 }
 
 std::string resolve_camera_device(const CameraConfig& cfg) {
-    std::error_code ec;
-    if (!cfg.primary_device.empty() && fs::exists(cfg.primary_device, ec)) {
+    if (is_valid_camera_node(cfg.primary_device)) {
         return cfg.primary_device;
     }
 
-    // Check fallback device
-    if (!cfg.fallback_device.empty() && fs::exists(cfg.fallback_device, ec)) {
+    if (is_valid_camera_node(cfg.fallback_device)) {
         return cfg.fallback_device;
     }
 
-    // Check default /dev/video0
-    if (fs::exists("/dev/video0", ec)) {
+    if (is_valid_camera_node("/dev/video0")) {
         return "/dev/video0";
     }
 
-    // Search /dev/v4l/by-id directory
+    // Search /dev/v4l/by-id directory (skip broken symlinks and non-character targets)
+    std::error_code ec;
     const std::string by_id_dir = "/dev/v4l/by-id";
-    if (fs::exists(by_id_dir, ec)) {
+    if (fs::exists(by_id_dir, ec) && !ec) {
         for (const auto& entry : fs::directory_iterator(by_id_dir, fs::directory_options::skip_permission_denied, ec)) {
             if (ec) break;
-            std::error_code st_ec;
-            auto status = entry.symlink_status(st_ec);
-            if (!st_ec && (fs::is_character_file(status) || fs::is_symlink(status))) {
+            if (is_valid_camera_node(entry.path().string())) {
                 return entry.path().string();
             }
         }
@@ -128,33 +165,31 @@ std::unique_ptr<cv::VideoCapture> open_camera(
     int fps,
     const std::string& fourcc
 ) {
-    if (!fs::exists(device_path)) {
-        throw std::runtime_error("Camera device does not exist: " + device_path);
+    fs::path canonical;
+    if (!is_valid_camera_node(device_path, &canonical)) {
+        throw std::runtime_error("Camera device is missing or not a V4L2 character device under /dev/: " + device_path);
     }
 
     auto cap = std::make_unique<cv::VideoCapture>();
-
     bool opened = false;
-    // 1. Try V4L2 with explicit string path
-    if (cap->open(device_path, cv::CAP_V4L2)) {
+
+    // 1. V4L2 with canonical device path (no auto/FFmpeg/GStreamer fallback to prevent reading regular files)
+    if (cap->open(canonical.string(), cv::CAP_V4L2)) {
         opened = true;
-    } else if (device_path.rfind("/dev/video", 0) == 0) {
-        // 2. Try V4L2 with numeric index (e.g. /dev/video0 -> 0)
-        try {
-            int idx = std::stoi(device_path.substr(10));
-            if (cap->open(idx, cv::CAP_V4L2)) {
-                opened = true;
-            }
-        } catch (...) {}
+    } else if (canonical.parent_path() == "/dev") {
+        // 2. V4L2 with strict numeric index (e.g. /dev/video0 -> 0)
+        int idx = parse_video_device_index(canonical.filename().string());
+        if (idx >= 0 && cap->open(idx, cv::CAP_V4L2)) {
+            opened = true;
+        }
     }
 
-    // 3. Fallback to default auto backend
-    if (!opened && !cap->open(device_path)) {
-        throw std::runtime_error("Could not open camera device at: " + device_path);
+    if (!opened) {
+        throw std::runtime_error("Could not open V4L2 camera device at: " + canonical.string());
     }
 
-    // Set FourCC if requested (e.g. MJPG)
-    if (fourcc.length() == 4) {
+    // Set FourCC only if strictly 4 ASCII alphanumeric characters
+    if (is_valid_fourcc(fourcc)) {
         cap->set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc(
             fourcc[0], fourcc[1], fourcc[2], fourcc[3]
         ));
@@ -180,8 +215,9 @@ std::unique_ptr<cv::VideoCapture> open_camera_with_fallback(const CameraConfig& 
     try {
         return open_camera(primary, cfg.width, cfg.height, cfg.fps, cfg.fourcc);
     } catch (const std::exception& e) {
-        if (!cfg.fallback_device.empty() && cfg.fallback_device != primary && fs::exists(cfg.fallback_device)) {
-            std::cerr << "[WARN] Primary camera (" << primary << ") failed: " << e.what() 
+        if (!cfg.fallback_device.empty() && cfg.fallback_device != primary &&
+            is_valid_camera_node(cfg.fallback_device)) {
+            std::cerr << "[WARN] Primary camera (" << primary << ") failed: " << e.what()
                       << ". Trying fallback camera (" << cfg.fallback_device << ")...\n";
             return open_camera(cfg.fallback_device, cfg.width, cfg.height, cfg.fps, cfg.fourcc);
         }
@@ -201,12 +237,31 @@ AmbientQuality check_ambient_quality(
         return q;
     }
 
-    // Convert to grayscale for metrics
+    if (frame.depth() != CV_8U) {
+        q.is_valid = false;
+        q.reason = "Unsupported frame bit depth";
+        return q;
+    }
+
+    // Convert to single-channel 8-bit grayscale safely
     cv::Mat gray;
-    if (frame.channels() == 3) {
-        cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
-    } else {
-        gray = frame;
+    switch (frame.channels()) {
+        case 1:
+            gray = frame;
+            break;
+        case 2:
+            cv::extractChannel(frame, gray, 0);
+            break;
+        case 3:
+            cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+            break;
+        case 4:
+            cv::cvtColor(frame, gray, cv::COLOR_BGRA2GRAY);
+            break;
+        default:
+            q.is_valid = false;
+            q.reason = "Unsupported frame channel count";
+            return q;
     }
 
     // Calculate mean pixel brightness
