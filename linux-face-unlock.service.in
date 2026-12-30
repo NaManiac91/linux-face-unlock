@@ -6,7 +6,7 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 WorkingDirectory=/
-ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/linux-face-unlock --daemon
+ExecStart="@CMAKE_INSTALL_FULL_BINDIR@/linux-face-unlock" --daemon
 Restart=on-failure
 RestartSec=3
 UMask=0077

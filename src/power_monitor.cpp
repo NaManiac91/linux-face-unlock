@@ -174,18 +174,20 @@ bool X11Monitor::ensure_connected() {
 
     std::string display_name;
     const char* env_display = getenv("DISPLAY");
+    const char* cur_xauth = getenv("XAUTHORITY");
     if (env_display && env_display[0] != '\0') {
         display_name = env_display;
-    } else {
+    }
+    if (display_name.empty() || !cur_xauth || cur_xauth[0] == '\0') {
         std::string sd_display;
         std::string sd_xauth;
         query_systemd_x11_env(sd_display, sd_xauth);
-        if (!sd_display.empty()) {
+        if (display_name.empty() && !sd_display.empty()) {
             display_name = sd_display;
-            const char* cur_xauth = getenv("XAUTHORITY");
-            if ((!cur_xauth || cur_xauth[0] == '\0') && !sd_xauth.empty()) {
-                setenv("XAUTHORITY", sd_xauth.c_str(), 1);
-            }
+        }
+        if ((!cur_xauth || cur_xauth[0] == '\0') && !sd_xauth.empty() &&
+            (sd_display.empty() || sd_display == display_name)) {
+            setenv("XAUTHORITY", sd_xauth.c_str(), 1);
         }
     }
 

@@ -116,7 +116,7 @@ Run the interactive enrollment tool to capture your facial variations (straight,
 ./build/linux-face-unlock --config ./config.json --enroll
 ```
 
-The tool will capture 5 consistent samples, extract 128-D normalized embedding vectors, and save them unencrypted with `chmod 0600` permissions (in a `0700` directory) into `~/.local/share/linux-face-unlock/user_embeddings.npy` (or relative to `--config` when explicitly specified).
+The tool will capture 5 consistent samples, extract 128-D normalized embedding vectors, and save them unencrypted with `chmod 0600` permissions (in a `0700` app data directory) into `~/.local/share/linux-face-unlock/user_embeddings.npy`. For relative `embeddings_file` values, resolution checks `~/.local/share/linux-face-unlock/` and legacy `~/.local/share/xfce-face-unlock/` first, then falls back to the directory of `--config` when explicitly specified.
 
 ### 4. Diagnostic & Live Test
 
@@ -187,6 +187,7 @@ All profiles, thresholds, and parameters can be tuned in `~/.config/linux-face-u
   * `"xfce"`: Uses `org.xfce.ScreenSaver` and `xfce4-screensaver-command -d`.
   * `"cinnamon"`: Uses `org.cinnamon.ScreenSaver` and `cinnamon-screensaver-command -d`.
   * `"mate"`: Uses `org.mate.ScreenSaver` and `mate-screensaver-command -d`.
+  * `"kde"`, `"gnome"`, `"generic"`: Currently map to `org.freedesktop.ScreenSaver` and `loginctl unlock-session`.
   * `"custom"`: Disables automatic profile assignment, relying strictly on explicit commands and D-Bus settings in `unlock`.
 
 ### Precedence & Custom Command Overrides

@@ -13,6 +13,7 @@
 namespace {
 
 constexpr size_t MAX_SUBPROCESS_OUTPUT_BYTES = 64 * 1024;
+constexpr guint SUBPROCESS_TIMEOUT_SECONDS = 15;
 
 std::string bytes_to_valid_utf8(const std::string& raw) {
     if (raw.empty()) {
@@ -26,8 +27,11 @@ std::string bytes_to_valid_utf8(const std::string& raw) {
 
 struct AsyncCmdContext {
     GSubprocess* proc = nullptr;
-    GCancellable* cancellable = nullptr;
-    gulong cancel_handler_id = 0;
+    GCancellable* caller_cancellable = nullptr;
+    GCancellable* work_cancellable = nullptr;
+    gulong caller_cancel_handler_id = 0;
+    gulong work_cancel_handler_id = 0;
+    GSource* timeout_source = nullptr;
     std::shared_ptr<std::atomic<bool>> ui_alive;
     std::function<void(const AsyncCommandResult&)> callback;
     GInputStream* stdout_stream = nullptr;
@@ -37,11 +41,44 @@ struct AsyncCmdContext {
     char stdout_buf[4096]{};
     char stderr_buf[4096]{};
     int pending_ops = 0;
-    bool cancelled = false;
+    std::atomic<bool> caller_cancelled{false};
+    bool timed_out = false;
     AsyncCommandResult result;
 };
 
-void on_cancelled(GCancellable*, gpointer user_data) {
+gboolean on_timeout(gpointer user_data) {
+    auto* ctx = static_cast<AsyncCmdContext*>(user_data);
+    if (!ctx) {
+        return G_SOURCE_REMOVE;
+    }
+    ctx->timed_out = true;
+    const std::string timeout_msg = "Command timed out after " + std::to_string(SUBPROCESS_TIMEOUT_SECONDS) + "s";
+    if (ctx->result.error_message.empty()) {
+        ctx->result.error_message = timeout_msg;
+    } else if (ctx->result.error_message.find("timed out") == std::string::npos) {
+        ctx->result.error_message += " (" + timeout_msg + ")";
+    }
+    if (ctx->proc) {
+        g_subprocess_force_exit(ctx->proc);
+    }
+    if (ctx->work_cancellable && !g_cancellable_is_cancelled(ctx->work_cancellable)) {
+        g_cancellable_cancel(ctx->work_cancellable);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void on_caller_cancelled(GCancellable*, gpointer user_data) {
+    auto* ctx = static_cast<AsyncCmdContext*>(user_data);
+    if (!ctx) {
+        return;
+    }
+    ctx->caller_cancelled.store(true);
+    if (ctx->work_cancellable && !g_cancellable_is_cancelled(ctx->work_cancellable)) {
+        g_cancellable_cancel(ctx->work_cancellable);
+    }
+}
+
+void on_work_cancelled(GCancellable*, gpointer user_data) {
     auto* ctx = static_cast<AsyncCmdContext*>(user_data);
     if (ctx && ctx->proc) {
         g_subprocess_force_exit(ctx->proc);
@@ -53,15 +90,24 @@ void finish_one_op(AsyncCmdContext* ctx) {
         return;
     }
 
-    if (ctx->cancellable && ctx->cancel_handler_id != 0) {
-        g_cancellable_disconnect(ctx->cancellable, ctx->cancel_handler_id);
-        ctx->cancel_handler_id = 0;
+    if (ctx->timeout_source) {
+        g_source_destroy(ctx->timeout_source);
+        g_source_unref(ctx->timeout_source);
+        ctx->timeout_source = nullptr;
+    }
+    if (ctx->caller_cancellable && ctx->caller_cancel_handler_id != 0) {
+        g_cancellable_disconnect(ctx->caller_cancellable, ctx->caller_cancel_handler_id);
+        ctx->caller_cancel_handler_id = 0;
+    }
+    if (ctx->work_cancellable && ctx->work_cancel_handler_id != 0) {
+        g_cancellable_disconnect(ctx->work_cancellable, ctx->work_cancel_handler_id);
+        ctx->work_cancel_handler_id = 0;
     }
 
     ctx->result.stdout_text = bytes_to_valid_utf8(ctx->stdout_raw);
     ctx->result.stderr_text = bytes_to_valid_utf8(ctx->stderr_raw);
 
-    if (!ctx->cancelled && ctx->ui_alive && ctx->ui_alive->load() && ctx->callback) {
+    if (!ctx->caller_cancelled.load() && ctx->ui_alive && ctx->ui_alive->load() && ctx->callback) {
         ctx->callback(ctx->result);
     }
 
@@ -69,9 +115,13 @@ void finish_one_op(AsyncCmdContext* ctx) {
         g_object_unref(ctx->proc);
         ctx->proc = nullptr;
     }
-    if (ctx->cancellable) {
-        g_object_unref(ctx->cancellable);
-        ctx->cancellable = nullptr;
+    if (ctx->caller_cancellable) {
+        g_object_unref(ctx->caller_cancellable);
+        ctx->caller_cancellable = nullptr;
+    }
+    if (ctx->work_cancellable) {
+        g_object_unref(ctx->work_cancellable);
+        ctx->work_cancellable = nullptr;
     }
     delete ctx;
 }
@@ -106,7 +156,9 @@ void on_stream_read_done(GObject* source_object, GAsyncResult* res, gpointer use
 
     if (n < 0) {
         if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            ctx->cancelled = true;
+            if (!ctx->timed_out) {
+                ctx->caller_cancelled.store(true);
+            }
         } else if (error && error->message && ctx->result.error_message.empty()) {
             ctx->result.error_message = error->message;
         }
@@ -127,7 +179,7 @@ void start_stream_read(AsyncCmdContext* parent, bool is_stdout) {
         buf,
         4096,
         G_PRIORITY_DEFAULT,
-        parent->cancellable,
+        parent->work_cancellable,
         on_stream_read_done,
         sctx
     );
@@ -141,7 +193,9 @@ void on_wait_done(GObject* source_object, GAsyncResult* res, gpointer user_data)
 
     if (!ok) {
         if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            ctx->cancelled = true;
+            if (!ctx->timed_out) {
+                ctx->caller_cancelled.store(true);
+            }
             g_subprocess_force_exit(proc);
         } else if (error && error->message && ctx->result.error_message.empty()) {
             ctx->result.error_message = error->message;
@@ -202,7 +256,8 @@ void run_command_async(
 
     auto* ctx = new AsyncCmdContext{};
     ctx->proc = proc;
-    ctx->cancellable = cancellable ? G_CANCELLABLE(g_object_ref(cancellable)) : nullptr;
+    ctx->caller_cancellable = cancellable ? G_CANCELLABLE(g_object_ref(cancellable)) : nullptr;
+    ctx->work_cancellable = g_cancellable_new();
     ctx->ui_alive = std::move(ui_alive);
     ctx->callback = std::move(callback);
     ctx->result.launched = true;
@@ -210,10 +265,16 @@ void run_command_async(
     ctx->stderr_stream = g_subprocess_get_stderr_pipe(proc);
     ctx->pending_ops = 1 + (ctx->stdout_stream ? 1 : 0) + (ctx->stderr_stream ? 1 : 0);
 
-    if (ctx->cancellable) {
-        ctx->cancel_handler_id = g_cancellable_connect(
-            ctx->cancellable,
-            G_CALLBACK(on_cancelled),
+    ctx->work_cancel_handler_id = g_cancellable_connect(
+        ctx->work_cancellable,
+        G_CALLBACK(on_work_cancelled),
+        ctx,
+        nullptr
+    );
+    if (ctx->caller_cancellable) {
+        ctx->caller_cancel_handler_id = g_cancellable_connect(
+            ctx->caller_cancellable,
+            G_CALLBACK(on_caller_cancelled),
             ctx,
             nullptr
         );
@@ -225,5 +286,8 @@ void run_command_async(
     if (ctx->stderr_stream) {
         start_stream_read(ctx, false);
     }
-    g_subprocess_wait_async(proc, ctx->cancellable, on_wait_done, ctx);
+    ctx->timeout_source = g_timeout_source_new_seconds(SUBPROCESS_TIMEOUT_SECONDS);
+    g_source_set_callback(ctx->timeout_source, on_timeout, ctx, nullptr);
+    g_source_attach(ctx->timeout_source, g_main_context_get_thread_default());
+    g_subprocess_wait_async(proc, ctx->work_cancellable, on_wait_done, ctx);
 }

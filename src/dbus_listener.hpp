@@ -8,6 +8,7 @@
 #ifndef DBUS_LISTENER_HPP
 #define DBUS_LISTENER_HPP
 
+#include <chrono>
 #include <string>
 #include <dbus/dbus.h>
 
@@ -54,7 +55,8 @@ public:
 private:
     bool connect_bus();
     void disconnect_bus();
-    void refresh_destination_owner();
+    void ensure_match_rules();
+    void refresh_destination_owner(bool force = false);
 
     std::string destination_;
     std::string object_path_;
@@ -64,6 +66,9 @@ private:
     bool valid_destination_ = false;
     bool valid_path_ = false;
     bool valid_interface_ = false;
+    bool active_match_added_ = false;
+    bool owner_match_added_ = false;
+    std::chrono::steady_clock::time_point last_owner_refresh_{};
     DBusConnection* conn_ = nullptr;
 };
 

@@ -90,7 +90,12 @@ if(nlohmann_json_FOUND)
 elseif(NLOHMANN_JSON_FOUND)
     target_include_directories(linux_face_unlock_core PUBLIC ${NLOHMANN_JSON_INCLUDE_DIRS})
 else()
-    target_include_directories(linux_face_unlock_core PUBLIC /usr/include/nlohmann)
+    find_path(NLOHMANN_JSON_INCLUDE_DIR nlohmann/json.hpp)
+    if(NLOHMANN_JSON_INCLUDE_DIR)
+        target_include_directories(linux_face_unlock_core PUBLIC ${NLOHMANN_JSON_INCLUDE_DIR})
+    else()
+        message(FATAL_ERROR "nlohmann/json.hpp not found. Install nlohmann-json3-dev.")
+    endif()
 endif()
 
 target_link_libraries(linux_face_unlock_core PUBLIC
@@ -193,6 +198,9 @@ if(BUILD_TESTING)
 endif()
 
 # 9. Configure systemd --user service unit with absolute ExecStart path
+if(CMAKE_INSTALL_FULL_BINDIR MATCHES "[\\\\\"%$\r\n]")
+    message(FATAL_ERROR "CMAKE_INSTALL_FULL_BINDIR contains characters unsupported in systemd ExecStart: ${CMAKE_INSTALL_FULL_BINDIR}")
+endif()
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/linux-face-unlock.service.in"
     "${CMAKE_CURRENT_BINARY_DIR}/linux-face-unlock.service"

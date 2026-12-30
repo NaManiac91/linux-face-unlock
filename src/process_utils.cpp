@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
@@ -183,8 +184,10 @@ CommandResult run_command_argv(
     if (!is_valid_command(argv)) {
         return res;
     }
-    if (timeout_seconds <= 0.0) {
+    if (!std::isfinite(timeout_seconds) || timeout_seconds <= 0.0) {
         timeout_seconds = 5.0;
+    } else if (timeout_seconds > 300.0) {
+        timeout_seconds = 300.0;
     }
 
     int pipefd[2] = {-1, -1};
@@ -318,7 +321,10 @@ CommandResult run_command_argv(
                     break;
                 } else if (errno == EINTR) {
                     continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
                 } else {
+                    eof = true;
                     break;
                 }
             }
