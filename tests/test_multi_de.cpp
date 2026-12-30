@@ -745,6 +745,19 @@ void test_embeddings_atomic_save_load_delete() {
     write_bytes_mode(bad_path, make_npy_bytes(1, "{'descr': '<f4', 'fortran_order': False, 'shape': (1, 128), }", zero_vals), 0600);
     assert(FaceEngine::load_embeddings(bad_path.string()).empty());
 
+    // Custom parent directory outside ~/.local/share/{linux,xfce}-face-unlock must not be silently chmod'd to 0700.
+    fs::path custom_dir = fs::current_path() / "custom_public_emb_dir";
+    fs::create_directories(custom_dir);
+    assert(chmod(custom_dir.c_str(), 0755) == 0);
+    std::string custom_emb = (custom_dir / "custom.npy").string();
+    assert(FaceEngine::save_embeddings(custom_emb, samples));
+    struct stat custom_dir_st{};
+    assert(stat(custom_dir.c_str(), &custom_dir_st) == 0);
+    assert((custom_dir_st.st_mode & 0777) == 0755);
+    struct stat custom_file_st{};
+    assert(stat(custom_emb.c_str(), &custom_file_st) == 0);
+    assert((custom_file_st.st_mode & 0777) == 0600);
+
     // Delete removes valid file idempotently
     assert(FaceEngine::delete_embeddings(emb_file));
     assert(!fs::exists(emb_file));

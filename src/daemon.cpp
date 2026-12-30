@@ -29,7 +29,7 @@ void signal_handler(int signum) {
 }
 
 bool is_valid_session_id(const char* val) {
-    if (!val || val[0] == '\0') {
+    if (!val || val[0] == '\0' || val[0] == '-') {
         return false;
     }
     size_t len = 0;
@@ -77,8 +77,9 @@ std::vector<std::string> resolve_unlock_command(const std::vector<std::string>& 
 
 LinuxFaceUnlockDaemon::LinuxFaceUnlockDaemon(const std::string& config_path)
     : config_path_(config_path) {
-    if (!config_.load(config_path_)) {
-        std::cerr << "[WARN] Using default configuration because config loading failed.\n";
+    config_loaded_ = config_.load(config_path_);
+    if (!config_loaded_) {
+        std::cerr << "[ERROR] Configuration failed to load; daemon will refuse to start with downgraded defaults.\n";
     }
 
     g_stop_signal = 0;
@@ -145,6 +146,10 @@ void LinuxFaceUnlockDaemon::stop() {
 }
 
 bool LinuxFaceUnlockDaemon::initialize() {
+    if (!config_loaded_) {
+        std::cerr << "[ERROR] Aborting daemon startup because configuration failed to load.\n";
+        return false;
+    }
     if (!acquire_instance_lock()) {
         return false;
     }
@@ -421,9 +426,7 @@ bool LinuxFaceUnlockDaemon::run() {
         double watchdog_elapsed = std::chrono::duration<double>(now - last_watchdog_time).count();
         if (watchdog_elapsed >= 20.0) {
             last_watchdog_time = now;
-            if (!dbus_listener_->is_connected()) {
-                dbus_listener_->reconnect();
-            }
+            dbus_listener_->reconnect();
             bool queried_locked = dbus_listener_->query_screen_locked();
             if (queried_locked != is_locked_) {
                 is_locked_ = queried_locked;

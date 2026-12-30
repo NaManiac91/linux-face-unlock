@@ -74,6 +74,7 @@ private:
     std::unique_ptr<DBusListener> dbus_listener_;
 
     std::atomic<bool> running_{true};
+    bool config_loaded_ = false;
     int lock_fd_ = -1;
     bool is_locked_ = false;
     int failed_attempts_ = 0;

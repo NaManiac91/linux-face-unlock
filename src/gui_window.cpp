@@ -895,9 +895,17 @@ void GuiWindow::toggle_enrollment() {
             std::vector<cv::Mat> captured_embeddings;
             cv::Mat frame;
             int consecutive_empty_frames = 0;
+            constexpr double ENROLL_TIMEOUT_SECONDS = 60.0;
+            const auto enroll_start = std::chrono::steady_clock::now();
+            bool timed_out = false;
 
             while (cap && !worker_stop_requested_.load() &&
                    static_cast<int>(captured_embeddings.size()) < target_samples) {
+                double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - enroll_start).count();
+                if (elapsed >= ENROLL_TIMEOUT_SECONDS) {
+                    timed_out = true;
+                    break;
+                }
                 if (!cap->read(frame) || frame.empty()) {
                     ++consecutive_empty_frames;
                     if (consecutive_empty_frames > 100) {
@@ -1001,6 +1009,8 @@ void GuiWindow::toggle_enrollment() {
 
             if (worker_stop_requested_.load()) {
                 final_message = "Enrollment cancelled. Camera released.";
+            } else if (timed_out) {
+                final_message = "Enrollment timed out after 60 seconds. Camera released.";
             } else if (static_cast<int>(captured_embeddings.size()) == target_samples) {
                 if (FaceEngine::save_embeddings(emb_path, captured_embeddings)) {
                     success = true;
@@ -1267,7 +1277,7 @@ void GuiWindow::toggle_live_test() {
             worker_running_.store(false);
             active_worker_mode_ = WorkerMode::None;
             set_camera_buttons_state();
-            gtk_label_set_text(GTK_LABEL(test_status_label_), stop_reason.c_str());
+            gtk_label_set_text(GTK_LABEL(test_status_label_), to_valid_utf8(stop_reason).c_str());
             if (had_error) {
                 show_info_bar(GTK_MESSAGE_ERROR, stop_reason);
             }

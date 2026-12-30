@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <opencv2/dnn.hpp>
@@ -30,6 +31,68 @@ constexpr size_t EMBEDDING_DIMS = 128;
 constexpr size_t MAX_EMBEDDINGS_COUNT = 64;
 constexpr size_t MAX_EMBEDDINGS_FILE_BYTES = 1024 * 1024;  // 1 MiB cap
 constexpr size_t MAX_NPY_HEADER_LEN = 65536;
+
+// Assumes standard Linux V4L2 layout: 1-ch grayscale, 2-ch YUY2, 3-ch BGR, 4-ch BGRA.
+cv::Mat ensure_bgr_u8(const cv::Mat& frame) {
+    if (frame.empty() || frame.dims != 2 || frame.depth() != CV_8U) {
+        return cv::Mat();
+    }
+    cv::Mat bgr;
+    switch (frame.channels()) {
+        case 3:
+            return frame;
+        case 1:
+            cv::cvtColor(frame, bgr, cv::COLOR_GRAY2BGR);
+            return bgr;
+        case 2:
+            if ((frame.cols & 1) != 0) {
+                return cv::Mat();
+            }
+            cv::cvtColor(frame, bgr, cv::COLOR_YUV2BGR_YUY2);
+            return bgr;
+        case 4:
+            cv::cvtColor(frame, bgr, cv::COLOR_BGRA2BGR);
+            return bgr;
+        default:
+            return cv::Mat();
+    }
+}
+
+bool is_dedicated_app_data_dir(const std::string& filepath) {
+    std::string home;
+    if (const char* env_home = std::getenv("HOME"); env_home && env_home[0] != '\0') {
+        home = env_home;
+    } else if (struct passwd* pw = getpwuid(getuid()); pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
+        home = pw->pw_dir;
+    }
+    if (home.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    fs::path target_norm = fs::weakly_canonical(filepath, ec);
+    if (ec) {
+        return false;
+    }
+    for (const char* rel : {"/.local/share/linux-face-unlock", "/.local/share/xfce-face-unlock"}) {
+        fs::path app_dir = fs::weakly_canonical(home + rel, ec);
+        if (!ec) {
+            auto t_it = target_norm.begin();
+            auto a_it = app_dir.begin();
+            bool within = true;
+            for (; a_it != app_dir.end(); ++a_it, ++t_it) {
+                if (t_it == target_norm.end() || *t_it != *a_it) {
+                    within = false;
+                    break;
+                }
+            }
+            if (within && t_it != target_norm.end()) {
+                return true;
+            }
+        }
+        ec.clear();
+    }
+    return false;
+}
 
 uint16_t read_u16_le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -261,29 +324,31 @@ bool FaceEngine::is_embedding_valid(const cv::Mat& emb) {
 }
 
 cv::Mat FaceEngine::detect_faces(const cv::Mat& frame) {
-    if (frame.empty()) {
+    cv::Mat bgr = ensure_bgr_u8(frame);
+    if (bgr.empty()) {
         return cv::Mat();
     }
 
     // Update input size if frame dimensions changed
-    cv::Size frame_size(frame.cols, frame.rows);
+    cv::Size frame_size(bgr.cols, bgr.rows);
     if (frame_size != current_input_size_) {
         current_input_size_ = frame_size;
         detector_->setInputSize(current_input_size_);
     }
 
     cv::Mat faces;
-    detector_->detect(frame, faces);
+    detector_->detect(bgr, faces);
     return faces;
 }
 
 cv::Mat FaceEngine::extract_embedding(const cv::Mat& frame, const cv::Mat& face_row) {
-    if (frame.empty() || face_row.empty()) {
+    cv::Mat bgr = ensure_bgr_u8(frame);
+    if (bgr.empty() || face_row.empty()) {
         return cv::Mat();
     }
 
     cv::Mat aligned_face;
-    recognizer_->alignCrop(frame, face_row, aligned_face);
+    recognizer_->alignCrop(bgr, face_row, aligned_face);
 
     cv::Mat feature;
     recognizer_->feature(aligned_face, feature);
@@ -496,7 +561,8 @@ bool FaceEngine::save_embeddings(const std::string& filepath, const std::vector<
     }
 
     std::string err;
-    if (!atomic_write_file(filepath, buffer.data(), buffer.size(), 0600, 0700, &err)) {
+    unsigned int dir_mode = is_dedicated_app_data_dir(filepath) ? 0700 : 0;
+    if (!atomic_write_file(filepath, buffer.data(), buffer.size(), 0600, dir_mode, &err)) {
         std::cerr << "[ERROR] Failed to save embeddings atomically: " << err << "\n";
         return false;
     }

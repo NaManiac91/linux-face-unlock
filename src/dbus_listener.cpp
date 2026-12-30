@@ -66,10 +66,50 @@ DBusListener::~DBusListener() {
 
 void DBusListener::disconnect_bus() {
     destination_owner_.clear();
+    active_match_added_ = false;
+    owner_match_added_ = false;
+    last_owner_refresh_ = {};
     if (conn_) {
         // Shared session bus connection from dbus_bus_get(): unref only, never close.
         dbus_connection_unref(conn_);
         conn_ = nullptr;
+    }
+}
+
+void DBusListener::ensure_match_rules() {
+    if (!is_connected() || !valid_destination_) {
+        return;
+    }
+
+    DBusError err;
+    dbus_error_init(&err);
+
+    if (valid_interface_ && !active_match_added_) {
+        std::string rule =
+            "type='signal',sender='" + destination_ + "',interface='" + interface_name_ + "',member='ActiveChanged'";
+        if (valid_path_) {
+            rule += ",path='" + object_path_ + "'";
+        }
+        dbus_bus_add_match(conn_, rule.c_str(), &err);
+        if (dbus_error_is_set(&err)) {
+            std::cerr << "[WARN] Failed to add D-Bus ActiveChanged match rule: " << err.message << "\n";
+            dbus_error_free(&err);
+        } else {
+            active_match_added_ = true;
+        }
+    }
+
+    if (!owner_match_added_) {
+        std::string owner_rule =
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+            "member='NameOwnerChanged',arg0='" + destination_ + "'";
+        dbus_bus_add_match(conn_, owner_rule.c_str(), &err);
+        if (dbus_error_is_set(&err)) {
+            std::cerr << "[WARN] Failed to add D-Bus NameOwnerChanged match rule: " << err.message << "\n";
+            dbus_error_free(&err);
+        } else {
+            owner_match_added_ = true;
+        }
     }
 }
 
@@ -97,28 +137,9 @@ bool DBusListener::connect_bus() {
         set_cloexec(bus_fd);
     }
 
-    if (valid_interface_) {
-        std::string rule = "type='signal',interface='" + interface_name_ + "',member='ActiveChanged'";
-        if (valid_path_) {
-            rule += ",path='" + object_path_ + "'";
-        }
-        dbus_bus_add_match(conn_, rule.c_str(), &err);
-        if (dbus_error_is_set(&err)) {
-            std::cerr << "[WARN] Failed to add D-Bus ActiveChanged match rule: " << err.message << "\n";
-            dbus_error_free(&err);
-        }
-    }
-
     if (valid_destination_) {
-        std::string owner_rule =
-            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
-            "member='NameOwnerChanged',arg0='" + destination_ + "'";
-        dbus_bus_add_match(conn_, owner_rule.c_str(), &err);
-        if (dbus_error_is_set(&err)) {
-            std::cerr << "[WARN] Failed to add D-Bus NameOwnerChanged match rule: " << err.message << "\n";
-            dbus_error_free(&err);
-        }
-        refresh_destination_owner();
+        ensure_match_rules();
+        refresh_destination_owner(true);
     }
 
     dbus_connection_flush(conn_);
@@ -127,16 +148,31 @@ bool DBusListener::connect_bus() {
 
 bool DBusListener::reconnect() {
     if (is_connected()) {
+        if (valid_destination_ && ((!active_match_added_ && valid_interface_) || !owner_match_added_)) {
+            bool had_owner_match = owner_match_added_;
+            ensure_match_rules();
+            if (!had_owner_match && owner_match_added_) {
+                refresh_destination_owner(true);
+            }
+            dbus_connection_flush(conn_);
+        }
         return true;
     }
     return connect_bus();
 }
 
-void DBusListener::refresh_destination_owner() {
-    destination_owner_.clear();
+void DBusListener::refresh_destination_owner(bool force) {
     if (!is_connected() || !valid_destination_) {
+        destination_owner_.clear();
         return;
     }
+    auto now = std::chrono::steady_clock::now();
+    if (!force && last_owner_refresh_ != std::chrono::steady_clock::time_point{} &&
+        std::chrono::duration<double>(now - last_owner_refresh_).count() < 3.0) {
+        return;
+    }
+    last_owner_refresh_ = now;
+    destination_owner_.clear();
 
     DBusError err;
     dbus_error_init(&err);
@@ -187,8 +223,9 @@ bool DBusListener::check_signal(bool& is_locked) {
 
     bool received_signal = false;
     DBusMessage* msg = nullptr;
+    constexpr int MAX_MESSAGES_PER_TICK = 64;
 
-    while ((msg = dbus_connection_pop_message(conn_)) != nullptr) {
+    for (int processed = 0; processed < MAX_MESSAGES_PER_TICK && (msg = dbus_connection_pop_message(conn_)) != nullptr; ++processed) {
         if (valid_destination_ &&
             dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged")) {
             const char* sender = dbus_message_get_sender(msg);
@@ -215,21 +252,14 @@ bool DBusListener::check_signal(bool& is_locked) {
             continue;
         }
 
-        if (valid_interface_ &&
+        if (valid_interface_ && valid_destination_ &&
             dbus_message_is_signal(msg, interface_name_.c_str(), "ActiveChanged")) {
             bool path_ok = !valid_path_ || dbus_message_has_path(msg, object_path_.c_str());
-            bool sender_ok = true;
-            if (valid_destination_) {
-                if (destination_owner_.empty()) {
-                    refresh_destination_owner();
-                }
-                const char* sender = dbus_message_get_sender(msg);
-                if (!destination_owner_.empty()) {
-                    sender_ok = (sender != nullptr && destination_owner_ == sender);
-                } else {
-                    sender_ok = false;
-                }
+            if (destination_owner_.empty()) {
+                refresh_destination_owner(false);
             }
+            const char* sender = dbus_message_get_sender(msg);
+            bool sender_ok = (!destination_owner_.empty() && sender != nullptr && destination_owner_ == sender);
 
             if (path_ok && sender_ok) {
                 DBusError err;
