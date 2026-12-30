@@ -758,6 +758,28 @@ void test_embeddings_atomic_save_load_delete() {
     assert(stat(custom_emb.c_str(), &custom_file_st) == 0);
     assert((custom_file_st.st_mode & 0777) == 0600);
 
+    // Exact app-data directory path itself must not cause its parent (~/.local/share) to be chmod'd 0700.
+    fs::path fake_home = fs::current_path() / "fake_home_emb_boundary";
+    fs::path share_dir = fake_home / ".local" / "share";
+    fs::create_directories(share_dir);
+    assert(chmod(share_dir.c_str(), 0755) == 0);
+    {
+        ScopedEnvVar home("HOME", fake_home.c_str());
+        std::string exact_dir_file = (share_dir / "linux-face-unlock").string();
+        assert(FaceEngine::save_embeddings(exact_dir_file, samples));
+        struct stat share_st{};
+        assert(stat(share_dir.c_str(), &share_st) == 0);
+        assert((share_st.st_mode & 0777) == 0755);
+        assert(FaceEngine::delete_embeddings(exact_dir_file));
+
+        std::string inside_app_dir = (share_dir / "linux-face-unlock" / "user_embeddings.npy").string();
+        assert(FaceEngine::save_embeddings(inside_app_dir, samples));
+        struct stat app_dir_st{};
+        assert(stat((share_dir / "linux-face-unlock").c_str(), &app_dir_st) == 0);
+        assert((app_dir_st.st_mode & 0777) == 0700);
+        assert(FaceEngine::delete_embeddings(inside_app_dir));
+    }
+
     // Delete removes valid file idempotently
     assert(FaceEngine::delete_embeddings(emb_file));
     assert(!fs::exists(emb_file));

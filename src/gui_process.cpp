@@ -41,7 +41,7 @@ struct AsyncCmdContext {
     char stdout_buf[4096]{};
     char stderr_buf[4096]{};
     int pending_ops = 0;
-    bool caller_cancelled = false;
+    std::atomic<bool> caller_cancelled{false};
     bool timed_out = false;
     AsyncCommandResult result;
 };
@@ -72,7 +72,7 @@ void on_caller_cancelled(GCancellable*, gpointer user_data) {
     if (!ctx) {
         return;
     }
-    ctx->caller_cancelled = true;
+    ctx->caller_cancelled.store(true);
     if (ctx->work_cancellable && !g_cancellable_is_cancelled(ctx->work_cancellable)) {
         g_cancellable_cancel(ctx->work_cancellable);
     }
@@ -107,7 +107,7 @@ void finish_one_op(AsyncCmdContext* ctx) {
     ctx->result.stdout_text = bytes_to_valid_utf8(ctx->stdout_raw);
     ctx->result.stderr_text = bytes_to_valid_utf8(ctx->stderr_raw);
 
-    if (!ctx->caller_cancelled && ctx->ui_alive && ctx->ui_alive->load() && ctx->callback) {
+    if (!ctx->caller_cancelled.load() && ctx->ui_alive && ctx->ui_alive->load() && ctx->callback) {
         ctx->callback(ctx->result);
     }
 
@@ -157,7 +157,7 @@ void on_stream_read_done(GObject* source_object, GAsyncResult* res, gpointer use
     if (n < 0) {
         if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             if (!ctx->timed_out) {
-                ctx->caller_cancelled = true;
+                ctx->caller_cancelled.store(true);
             }
         } else if (error && error->message && ctx->result.error_message.empty()) {
             ctx->result.error_message = error->message;
@@ -194,7 +194,7 @@ void on_wait_done(GObject* source_object, GAsyncResult* res, gpointer user_data)
     if (!ok) {
         if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             if (!ctx->timed_out) {
-                ctx->caller_cancelled = true;
+                ctx->caller_cancelled.store(true);
             }
             g_subprocess_force_exit(proc);
         } else if (error && error->message && ctx->result.error_message.empty()) {

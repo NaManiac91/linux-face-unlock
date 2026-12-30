@@ -198,6 +198,9 @@ if(BUILD_TESTING)
 endif()
 
 # 9. Configure systemd --user service unit with absolute ExecStart path
+if(CMAKE_INSTALL_FULL_BINDIR MATCHES "[\\\\\"%$\r\n]")
+    message(FATAL_ERROR "CMAKE_INSTALL_FULL_BINDIR contains characters unsupported in systemd ExecStart: ${CMAKE_INSTALL_FULL_BINDIR}")
+endif()
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/linux-face-unlock.service.in"
     "${CMAKE_CURRENT_BINARY_DIR}/linux-face-unlock.service"
