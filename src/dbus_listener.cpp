@@ -191,22 +191,25 @@ bool DBusListener::check_signal(bool& is_locked) {
     while ((msg = dbus_connection_pop_message(conn_)) != nullptr) {
         if (valid_destination_ &&
             dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged")) {
-            const char* name = nullptr;
-            const char* old_owner = nullptr;
-            const char* new_owner = nullptr;
-            DBusError err;
-            dbus_error_init(&err);
-            if (dbus_message_get_args(
-                    msg,
-                    &err,
-                    DBUS_TYPE_STRING, &name,
-                    DBUS_TYPE_STRING, &old_owner,
-                    DBUS_TYPE_STRING, &new_owner,
-                    DBUS_TYPE_INVALID
-                ) && name && destination_ == name) {
-                destination_owner_ = (new_owner && new_owner[0] != '\0') ? new_owner : "";
-            } else if (dbus_error_is_set(&err)) {
-                dbus_error_free(&err);
+            const char* sender = dbus_message_get_sender(msg);
+            if (sender && std::strcmp(sender, "org.freedesktop.DBus") == 0) {
+                const char* name = nullptr;
+                const char* old_owner = nullptr;
+                const char* new_owner = nullptr;
+                DBusError err;
+                dbus_error_init(&err);
+                if (dbus_message_get_args(
+                        msg,
+                        &err,
+                        DBUS_TYPE_STRING, &name,
+                        DBUS_TYPE_STRING, &old_owner,
+                        DBUS_TYPE_STRING, &new_owner,
+                        DBUS_TYPE_INVALID
+                    ) && name && destination_ == name) {
+                    destination_owner_ = (new_owner && new_owner[0] != '\0') ? new_owner : "";
+                } else if (dbus_error_is_set(&err)) {
+                    dbus_error_free(&err);
+                }
             }
             dbus_message_unref(msg);
             continue;

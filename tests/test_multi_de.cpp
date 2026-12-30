@@ -578,6 +578,20 @@ void test_atomic_write_hardening() {
     fs::create_directory_symlink(dir, link_dir);
     assert(!atomic_write_file((link_dir / "x.bin").string(), "abc", 3, 0600, 0700, &err));
 
+    // AppConfig::save() on a custom non-XDG directory must NOT chmod 0700 the parent dir.
+    fs::path custom_dir = fs::current_path() / "custom_repo_dir";
+    fs::create_directories(custom_dir);
+    assert(chmod(custom_dir.c_str(), 0755) == 0);
+    AppConfig custom_cfg;
+    custom_cfg.reset_defaults();
+    assert(custom_cfg.save((custom_dir / "config.json").string(), &err));
+    struct stat cdst{};
+    struct stat cfst{};
+    assert(stat(custom_dir.c_str(), &cdst) == 0);
+    assert((cdst.st_mode & 0777) == 0755);
+    assert(stat((custom_dir / "config.json").c_str(), &cfst) == 0);
+    assert((cfst.st_mode & 0777) == 0600);
+
     std::cout << "[PASS] atomic_write_file enforces 0700 on existing dir & rejects symlink parent\n";
 }
 

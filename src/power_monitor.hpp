@@ -8,6 +8,7 @@
 #ifndef POWER_MONITOR_HPP
 #define POWER_MONITOR_HPP
 
+#include <chrono>
 #include <string>
 #include <X11/Xlib.h>
 #include <X11/extensions/scrnsaver.h>
@@ -37,6 +38,12 @@ public:
     bool is_available() const { return display_ != nullptr; }
 
     /**
+     * @brief Attempts (rate-limited) to connect to the local X11 display if not yet connected.
+     *        Handles user daemons started before DISPLAY/XAUTHORITY are imported into systemd --user.
+     */
+    bool ensure_connected();
+
+    /**
      * @brief Checks whether the display is currently powered on via DPMS.
      * @return True if display is ON, False if blanked/sleeping/off.
      */
@@ -61,6 +68,9 @@ private:
     XScreenSaverInfo* xss_info_ = nullptr;
     int (*prev_error_handler_)(Display*, XErrorEvent*) = nullptr;
     bool installed_error_handler_ = false;
+    bool warned_no_display_ = false;
+    unsigned int connect_failures_ = 0;
+    std::chrono::steady_clock::time_point last_connect_attempt_{};
 };
 
 #endif // POWER_MONITOR_HPP

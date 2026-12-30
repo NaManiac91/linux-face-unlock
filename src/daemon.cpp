@@ -51,6 +51,23 @@ std::vector<std::string> resolve_unlock_command(const std::vector<std::string>& 
         const char* session_id = getenv("XDG_SESSION_ID");
         if (is_valid_session_id(session_id)) {
             cmd.emplace_back(session_id);
+        } else {
+            CommandResult res = run_command_argv(
+                {"loginctl", "show-user", std::to_string(getuid()), "-p", "Display", "--value"},
+                1.5,
+                true,
+                true,
+                128
+            );
+            if (res.succeeded()) {
+                std::string sid = res.stdout_text;
+                while (!sid.empty() && (sid.back() == '\n' || sid.back() == '\r' || sid.back() == ' ')) {
+                    sid.pop_back();
+                }
+                if (is_valid_session_id(sid.c_str())) {
+                    cmd.push_back(std::move(sid));
+                }
+            }
         }
     }
     return cmd;
@@ -174,6 +191,7 @@ bool LinuxFaceUnlockDaemon::trigger_unlock() {
     std::cout << "[INFO] Triggering screen unlock...\n";
 
     // Wake and reset X11 display first
+    x11_monitor_.ensure_connected();
     x11_monitor_.wake_display();
 
     // 1. Try primary unlock command
@@ -202,6 +220,10 @@ bool LinuxFaceUnlockDaemon::trigger_unlock() {
 }
 
 bool LinuxFaceUnlockDaemon::attempt_face_recognition() {
+    return run_recognition_attempt() == AttemptOutcome::Unlocked;
+}
+
+LinuxFaceUnlockDaemon::AttemptOutcome LinuxFaceUnlockDaemon::run_recognition_attempt() {
     std::string camera_device = resolve_camera_device(config_.camera);
     double max_timeout = config_.camera.capture_timeout_seconds;
     float cos_threshold = config_.biometrics.cosine_similarity_threshold;
@@ -217,12 +239,14 @@ bool LinuxFaceUnlockDaemon::attempt_face_recognition() {
         cap = open_camera_with_fallback(config_.camera);
     } catch (const std::exception& e) {
         std::cerr << "[WARN] Camera device unavailable: " << e.what() << "\n";
-        return false;
+        return AttemptOutcome::AmbientAbort;
     }
 
     auto start_time = std::chrono::steady_clock::now();
     int consecutive_matches = 0;
     int dark_frames_count = 0;
+    bool saw_unverified_face = false;
+    bool aborted_dark = false;
     cv::Mat frame;
 
     while (should_continue()) {
@@ -237,12 +261,12 @@ bool LinuxFaceUnlockDaemon::attempt_face_recognition() {
         if (config_.unlock.check_lid_state && is_laptop_lid_closed()) {
             std::cout << "[INFO] Laptop lid closed during recognition. Releasing camera.\n";
             cap->release();
-            return false;
+            return AttemptOutcome::AmbientAbort;
         }
         if (config_.unlock.check_dpms_state && !x11_monitor_.is_display_on()) {
             std::cout << "[INFO] Display entered sleep during recognition. Releasing camera.\n";
             cap->release();
-            return false;
+            return AttemptOutcome::AmbientAbort;
         }
 
         // Check if unlocked externally (e.g. password entered)
@@ -252,7 +276,7 @@ bool LinuxFaceUnlockDaemon::attempt_face_recognition() {
                 std::cout << "[INFO] Screen unlocked externally. Releasing camera.\n";
                 is_locked_ = false;
                 cap->release();
-                return true;
+                return AttemptOutcome::Unlocked;
             }
         }
 
@@ -269,6 +293,7 @@ bool LinuxFaceUnlockDaemon::attempt_face_recognition() {
                 if (dark_frames_count >= 12) {
                     std::cout << "[INFO] Ambient lighting too dark (mean: "
                               << quality.brightness << "). Aborting camera attempt.\n";
+                    aborted_dark = true;
                     break;
                 }
             } else {
@@ -318,9 +343,10 @@ bool LinuxFaceUnlockDaemon::attempt_face_recognition() {
                 if (consecutive_matches >= consecutive_required) {
                     std::cout << "[INFO] Face verified! Releasing camera and triggering unlock...\n";
                     cap->release();
-                    return trigger_unlock();
+                    return trigger_unlock() ? AttemptOutcome::Unlocked : AttemptOutcome::UnlockFailed;
                 }
             } else {
+                saw_unverified_face = true;
                 consecutive_matches = 0;
             }
         } else {
@@ -331,8 +357,13 @@ bool LinuxFaceUnlockDaemon::attempt_face_recognition() {
     }
 
     cap->release();
-    std::cout << "[INFO] Face recognition timed out after " << max_timeout << "s without confirmation.\n";
-    return false;
+    if (!aborted_dark) {
+        std::cout << "[INFO] Face recognition timed out after " << max_timeout << "s without confirmation.\n";
+    }
+    if (saw_unverified_face) {
+        return AttemptOutcome::Mismatch;
+    }
+    return AttemptOutcome::AmbientAbort;
 }
 
 bool LinuxFaceUnlockDaemon::run() {
@@ -383,7 +414,10 @@ bool LinuxFaceUnlockDaemon::run() {
 
         auto now = std::chrono::steady_clock::now();
 
-        // 2. Slow fallback watchdog check & throttled D-Bus reconnect (always rate-limited to 20s)
+        // 2. Slow fallback watchdog check, X11 reconnect & throttled D-Bus reconnect (rate-limited)
+        if (!x11_monitor_.is_available()) {
+            x11_monitor_.ensure_connected();
+        }
         double watchdog_elapsed = std::chrono::duration<double>(now - last_watchdog_time).count();
         if (watchdog_elapsed >= 20.0) {
             last_watchdog_time = now;
@@ -475,14 +509,14 @@ bool LinuxFaceUnlockDaemon::run() {
                               << standby_cooldown << "s)...\n";
                 } else {
                     std::cout << "[INFO] Screen is locked (attempt " << (failed_attempts_ + 1)
-                              << "/" << max_attempts << ", total " << (total_failed_attempts_ + 1)
+                              << "/" << max_attempts << ", mismatches " << total_failed_attempts_
                               << "/" << max_cycle_attempts << "). Initiating face recognition...\n";
                 }
 
-                bool success = attempt_face_recognition();
+                AttemptOutcome outcome = run_recognition_attempt();
                 last_attempt_time = std::chrono::steady_clock::now();
 
-                if (success) {
+                if (outcome == AttemptOutcome::Unlocked) {
                     is_locked_ = false;
                     failed_attempts_ = 0;
                     total_failed_attempts_ = 0;
@@ -490,10 +524,12 @@ bool LinuxFaceUnlockDaemon::run() {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                 } else {
                     failed_attempts_++;
-                    total_failed_attempts_++;
+                    if (outcome == AttemptOutcome::Mismatch) {
+                        total_failed_attempts_++;
+                    }
                     if (total_failed_attempts_ >= max_cycle_attempts) {
                         lock_cycle_exhausted_ = true;
-                        std::cout << "[INFO] Maximum biometric attempts (" << max_cycle_attempts
+                        std::cout << "[INFO] Maximum biometric mismatch attempts (" << max_cycle_attempts
                                   << ") reached for this lock cycle. Please unlock with your password.\n";
                     } else if (failed_attempts_ >= max_attempts) {
                         std::cout << "[INFO] Max consecutive attempts (" << max_attempts

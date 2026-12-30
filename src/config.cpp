@@ -831,7 +831,19 @@ bool AppConfig::save(const std::string& custom_path, std::string* error_out) {
     j["unlock"] = unlock_j;
 
     std::string content = j.dump(2) + "\n";
-    if (!atomic_write_file(target_path, content.data(), content.size(), 0600, 0700, error_out)) {
+    unsigned int dir_mode = 0;
+    std::string user_home = get_user_home();
+    if (!user_home.empty()) {
+        std::error_code ec;
+        fs::path target_norm = fs::weakly_canonical(target_path, ec);
+        if (!ec) {
+            fs::path app_cfg_dir = fs::weakly_canonical(user_home + "/.config/linux-face-unlock", ec);
+            if (!ec && is_within_dir(target_norm, app_cfg_dir)) {
+                dir_mode = 0700;
+            }
+        }
+    }
+    if (!atomic_write_file(target_path, content.data(), content.size(), 0600, dir_mode, error_out)) {
         return false;
     }
 

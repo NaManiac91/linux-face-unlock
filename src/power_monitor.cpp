@@ -6,6 +6,7 @@
  */
 
 #include "power_monitor.hpp"
+#include "process_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -15,6 +16,9 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -34,6 +38,80 @@ void set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
     if (flags >= 0) {
         fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+bool is_local_display_spec(const std::string& val) {
+    // Allow only local Unix-socket X11 displays: :<num> or :<num>.<num>
+    if (val.size() < 2 || val[0] != ':') {
+        return false;
+    }
+    size_t i = 1;
+    size_t digits = 0;
+    while (i < val.size() && std::isdigit(static_cast<unsigned char>(val[i]))) {
+        ++i;
+        ++digits;
+    }
+    if (digits == 0) {
+        return false;
+    }
+    if (i == val.size()) {
+        return true;
+    }
+    if (val[i++] != '.') {
+        return false;
+    }
+    size_t screen_digits = 0;
+    while (i < val.size() && std::isdigit(static_cast<unsigned char>(val[i]))) {
+        ++i;
+        ++screen_digits;
+    }
+    return screen_digits > 0 && i == val.size();
+}
+
+bool is_safe_xauthority_file(const std::string& path) {
+    if (path.empty() || path[0] != '/' || path.find('\0') != std::string::npos) {
+        return false;
+    }
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) {
+        return false;
+    }
+    return S_ISREG(st.st_mode) && st.st_uid == getuid();
+}
+
+void query_systemd_x11_env(std::string& out_display, std::string& out_xauthority) {
+    out_display.clear();
+    out_xauthority.clear();
+
+    CommandResult res = run_command_argv(
+        {"systemctl", "--user", "show-environment"},
+        1.5,
+        true,
+        true,
+        16384
+    );
+    if (!res.succeeded()) {
+        return;
+    }
+
+    std::istringstream iss(res.stdout_text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.rfind("DISPLAY=", 0) == 0) {
+            std::string cand = line.substr(8);
+            if (is_local_display_spec(cand)) {
+                out_display = std::move(cand);
+            }
+        } else if (line.rfind("XAUTHORITY=", 0) == 0) {
+            std::string cand = line.substr(11);
+            if (is_safe_xauthority_file(cand)) {
+                out_xauthority = std::move(cand);
+            }
+        }
     }
 }
 
@@ -78,22 +156,62 @@ bool is_laptop_lid_closed() {
 }
 
 X11Monitor::X11Monitor() {
-    const char* display_name = getenv("DISPLAY");
-    if (!display_name || display_name[0] == '\0') {
-        std::cerr << "[WARN] DISPLAY is not set; X11 DPMS/idle monitoring disabled.\n";
-        return;
+    ensure_connected();
+}
+
+bool X11Monitor::ensure_connected() {
+    if (display_) {
+        return true;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    double retry_interval = (connect_failures_ < 4) ? 15.0 : 60.0;
+    if (last_connect_attempt_ != std::chrono::steady_clock::time_point{} &&
+        std::chrono::duration<double>(now - last_connect_attempt_).count() < retry_interval) {
+        return false;
+    }
+    last_connect_attempt_ = now;
+
+    std::string display_name;
+    const char* env_display = getenv("DISPLAY");
+    if (env_display && env_display[0] != '\0') {
+        display_name = env_display;
+    } else {
+        std::string sd_display;
+        std::string sd_xauth;
+        query_systemd_x11_env(sd_display, sd_xauth);
+        if (!sd_display.empty()) {
+            display_name = sd_display;
+            const char* cur_xauth = getenv("XAUTHORITY");
+            if ((!cur_xauth || cur_xauth[0] == '\0') && !sd_xauth.empty()) {
+                setenv("XAUTHORITY", sd_xauth.c_str(), 1);
+            }
+        }
+    }
+
+    if (display_name.empty()) {
+        ++connect_failures_;
+        if (!warned_no_display_) {
+            std::cerr << "[WARN] DISPLAY is not set yet; X11 DPMS/idle monitoring paused until available.\n";
+            warned_no_display_ = true;
+        }
+        return false;
     }
 
     prev_error_handler_ = XSetErrorHandler(non_fatal_x11_error_handler);
     installed_error_handler_ = true;
 
-    display_ = XOpenDisplay(display_name);
+    display_ = XOpenDisplay(display_name.c_str());
     if (!display_) {
-        std::cerr << "[WARN] Unable to connect to X11 display: " << display_name << "\n";
+        ++connect_failures_;
+        if (!warned_no_display_) {
+            std::cerr << "[WARN] Unable to connect to X11 display: " << display_name << "\n";
+            warned_no_display_ = true;
+        }
         XSetErrorHandler(prev_error_handler_);
         installed_error_handler_ = false;
         prev_error_handler_ = nullptr;
-        return;
+        return false;
     }
 
     set_cloexec(ConnectionNumber(display_));
@@ -106,6 +224,14 @@ X11Monitor::X11Monitor() {
     if (has_xss_) {
         xss_info_ = XScreenSaverAllocInfo();
     }
+
+    connect_failures_ = 0;
+    if (warned_no_display_) {
+        std::cout << "[INFO] Connected to X11 display (" << display_name
+                  << "); DPMS/idle monitoring active.\n";
+        warned_no_display_ = false;
+    }
+    return true;
 }
 
 X11Monitor::~X11Monitor() {

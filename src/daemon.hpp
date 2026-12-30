@@ -54,6 +54,14 @@ public:
     bool trigger_unlock();
 
 private:
+    enum class AttemptOutcome {
+        Unlocked,
+        Mismatch,
+        AmbientAbort,
+        UnlockFailed,
+    };
+
+    AttemptOutcome run_recognition_attempt();
     bool should_continue() const;
     bool acquire_instance_lock();
     void release_instance_lock();
